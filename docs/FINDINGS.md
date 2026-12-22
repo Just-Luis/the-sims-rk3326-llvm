@@ -119,3 +119,21 @@ caller_regsfirst_8:
   - Restored `51.90 MiB` `LZ4-v2` -> `114.30 MiB` RAM (`2` threads, `mono=45647.5 ms`) in **`251.73 ms`** (`pre-entry ready in 280.18 ms`, `RSS = 246.4 MiB`).
   - Resumed `tid=1` mid-function at **`0x00604a20`** (`esp=0x00efee4c`) + parked audio thread `tid=2` cleanly via `g_resume_entries[]` + cold `%resume_dispatch`.
   - Presented **`63` Neighborhood frames in `1.30 s` (`48.46 FPS avg`, `20.6 ms/frame`)** on `sims-arm64` (even with non-PGO `minsize optsize` guest code!), streaming `Music/Modes/NhoodUS/nhood2.mp3` natively in LLVM IR (`30` `mix_audio` calls, `1.0 ms`, `0.1%` of wall) with **`0` traps and `0` crashes**.
+
+### `M4` Whole-Program ThinLTO + Clang-16 PGO Pipeline (`2026-12-22`, `sims-arm64`)
+- **Automated 2-Pass Pipeline (`tools/build_pgo.sh` + `--pgo-hot-funcs`):**
+  - **`.ll` IR-PGO Micro-Smoke:** Confirmed `clang-16 -O2 -fprofile-generate` natively instruments textual `.ll` IR (`Instrumentation level: IR`), links `libclang_rt.profile` cleanly with `-shared -Wl,--version-script=sims_guest.ver`, flushes `.profraw` on `dlopen` + exit, and `clang-16 -O2 -flto=thin -fprofile-use` consumes `.profdata` cleanly.
+  - **Pass 1 (`--pgo-generate --no-thin-lto`, `-O2`):** Built instrumented `libsims_guest.so` (`25,617` functions), ran `65 s` cold-boot + Neighborhood trace (`4.8 MiB` `.profraw`) + `20 s` warm-boot steady-state Neighborhood trace (`4.8 MiB` `.profraw`), merged into `/srv/sims-cache/pgo/sims.profdata` (`5.6 MiB`, `25,640` total functions, `max_fn_count = 216,348,461`, `max_block_count = 7,442,909,722` in `fn_00606395`).
+  - **Tier A vs. Tier B Size Budget:**
+    - Tier A (`-O2 -flto=thin -fprofile-use` globally, no `minsize` on cold functions): `.text = 28.59 MiB` (`-1.75 MiB` vs unprofiled `-O2`, `3.59 MiB` over `25.00 MiB` cap).
+    - **Tier B (`--pgo-hot-funcs hot_funcs.txt`):** Extracted all **`5,344`** executed guest functions (`count > 0`) for full unthrottled `-O2` + ThinLTO + PGO while keeping `0`-count cold functions at `minsize optsize` + `-Wl,--icf=safe`. Result: **`.text = 22.54 MiB`** (`23,633,772 B` <= `25.00 MiB`, **`2.46 MiB` spare headroom**), **`0` LSE**, **`GLIBC_2.29`**, strictly **`5`** dynamic exports.
+- **Correctness & Before/After Benchmarks (`sims-arm64`, `hooks_available = 0x0`):**
+  - **Cold-Boot Headless Parity (`--headless-frames 5`):** **`frame_0001.png` SHA-256 = `e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79` (EXACT)**, `0` traps, `0` crashes.
+  - **Side-by-Side Performance (`M3` Unprofiled `20.54 MiB` vs. `M4` ThinLTO + PGO `22.54 MiB`):**
+    | Workload (`sims-arm64`, `hooks=0x0`) | `M3` Unprofiled (`minsize`) | `M4` ThinLTO + PGO (`5,344` hot fns `-O2`) | Delta |
+    | --- | :---: | :---: | :---: |
+    | Cold-boot `--headless-frames 5` | `3.77 s` | **`2.80 s`** | **`-25.7%` wall time** |
+    | Background loader `tid=3` finish | `17.42 s` | **`12.20 s`** | **`-30.0%` load time** |
+    | 20s Cold-Boot + Neighborhood (back-to-back) | `275` frames (`13.37 FPS`, Guest `63.1 ms/f`) | **`455` frames (`22.45 FPS`, Guest `34.6 ms/f`)** | **`+67.9%` FPS (`1.82×` guest)** |
+    | Warm-Boot Steady-State Neighborhood (`LZ4-v2`) | `48.46 FPS` (`20.6 ms/f`) | **`61.01 FPS` (`16.4 ms/f`, Guest `13.8 ms/f`, Host `2.6 ms/f`)** | **`+25.9%` FPS** |
+  - **Warm-Boot `LZ4-v2` Roundtrip (`M4` PGO):** Saved `51.49 MiB` `SIMS1SNAP02` (`114.03 MiB` RAM) in `629.96 ms`; restored ready in **`275.55 ms`** (`RSS = 245.7 MiB`), rendered **`1,237` frames in `20.28 s` (`61.01 FPS avg`)** streaming `nhood2.mp3` natively in LLVM IR (`0.1%` wall, `0` traps, `0` crashes).

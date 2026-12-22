@@ -22,12 +22,14 @@ pub fn emit_build_ninja(
     let pgo_flag = if config.pgo_generate {
         "-fprofile-generate".to_string()
     } else if let Some(path) = &config.pgo_profile_path {
-        format!("-fprofile-use={path}")
+        format!(
+            "-fprofile-use={path} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+        )
     } else {
         String::new()
     };
 
-    let opt_flag = if config.pgo_profile_path.is_some() {
+    let opt_flag = if config.pgo_generate || config.pgo_profile_path.is_some() {
         "-O2"
     } else {
         "-Os"

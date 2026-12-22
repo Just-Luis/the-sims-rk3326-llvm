@@ -1351,6 +1351,7 @@ fn diff_x87_all_isa_thinlto_cortex_a35_gate() {
         enable_thin_lto: true,
         pgo_generate: false,
         pgo_profile_path: None,
+        pgo_hot_funcs: None,
         checked_memory: false,
         sync_flags_at_boundary: true,
     };

@@ -43,6 +43,10 @@ pub struct LlvmBackendConfig {
     pub enable_thin_lto: bool,
     pub pgo_generate: bool,
     pub pgo_profile_path: Option<String>,
+    /// Optional set of executed guest function VAs from `sims.profdata`. When set, functions in
+    /// this set compile at full `-O2` + ThinLTO + PGO while `0`-count cold functions retain
+    /// `minsize optsize` to stay comfortably within the RK3326 `.text <= 25.00 MiB` budget.
+    pub pgo_hot_funcs: Option<HashSet<u32>>,
     pub checked_memory: bool,
     /// When `true` (ISA differential test mode), unpack/pack `cpu->regs[FLAGS]` at function
     /// entry/exit so tests can inspect every EFLAGS bit. Always `false` in production builds.
@@ -57,6 +61,7 @@ impl Default for LlvmBackendConfig {
             enable_thin_lto: true,
             pgo_generate: false,
             pgo_profile_path: None,
+            pgo_hot_funcs: None,
             checked_memory: false,
             sync_flags_at_boundary: false,
         }
@@ -206,6 +211,11 @@ pub fn emit_from_discovered(
 
         for &va in chunk {
             defined.insert(va);
+            ctx.minsize = if let Some(hot) = &config.pgo_hot_funcs {
+                !hot.contains(&va)
+            } else {
+                config.pgo_profile_path.is_none() && !config.pgo_generate
+            };
             let func_idx = func_idx_by_va[&va];
             let (blocks, block_index) = &funcs[&va];
             let lowered = lower::lower_function(va, blocks, block_index, &mut ctx);

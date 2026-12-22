@@ -2,6 +2,7 @@
 //! (`build.ninja` + `shard_*.ll` + `guest_trampoline.ll` + `guest_rt.c` + `sims_guest.ver`).
 
 use sims_compiler::{complete_profile_json, Compiler, LlvmBackendConfig, TargetArch};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ fn usage() -> ! {
            --no-thin-lto        Disable -flto=thin\n\
            --pgo-generate       Emit -fprofile-generate instrumented build\n\
            --pgo-use <PROFDATA> Emit -fprofile-use=<PROFDATA> optimized build\n\
+           --pgo-hot-funcs <F>  File of executed fn_XXXXXXXX/hex VAs (others keep minsize optsize)\n\
            --checked-memory     Enable per-access guest memory bounds checks\n"
     );
     std::process::exit(2);
@@ -48,6 +50,28 @@ fn main() {
             "--pgo-use" => {
                 let p = args.next().unwrap_or_else(|| usage());
                 config.pgo_profile_path = Some(p);
+            }
+            "--pgo-hot-funcs" => {
+                let p = args.next().unwrap_or_else(|| usage());
+                let text = std::fs::read_to_string(&p)
+                    .unwrap_or_else(|e| panic!("failed to read --pgo-hot-funcs {p}: {e}"));
+                let mut set = HashSet::new();
+                for line in text.lines() {
+                    let s = line.trim();
+                    if s.is_empty() || s.starts_with('#') {
+                        continue;
+                    }
+                    let hex = s
+                        .strip_prefix("fn_")
+                        .or_else(|| s.strip_prefix("0x"))
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s);
+                    if let Ok(va) = u32::from_str_radix(hex, 16) {
+                        set.insert(va);
+                    }
+                }
+                println!("[sims-compile] loaded {} hot PGO functions from {p}", set.len());
+                config.pgo_hot_funcs = Some(set);
             }
             "--checked-memory" => config.checked_memory = true,
             "-h" | "--help" => usage(),

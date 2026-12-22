@@ -92,6 +92,7 @@ pub(super) fn run_llvm_diff_cases(
         enable_thin_lto: true,
         pgo_generate: false,
         pgo_profile_path: None,
+        pgo_hot_funcs: None,
         checked_memory,
         sync_flags_at_boundary: true,
     };
@@ -546,6 +547,7 @@ fn m1_emit_and_verify_differential_and_cortex_a35_gates() {
         enable_thin_lto: true,
         pgo_generate: false,
         pgo_profile_path: None,
+        pgo_hot_funcs: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
@@ -778,6 +780,7 @@ fn m1_cortex_a35_codegen_inspection() {
         enable_thin_lto: false,
         pgo_generate: false,
         pgo_profile_path: None,
+        pgo_hot_funcs: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
@@ -876,6 +879,7 @@ fn m2_seh_unwind_and_warmboot_resume() {
         enable_thin_lto: true,
         pgo_generate: false,
         pgo_profile_path: None,
+        pgo_hot_funcs: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
