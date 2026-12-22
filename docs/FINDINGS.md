@@ -103,3 +103,19 @@ caller_regsfirst_8:
   - Dynamic exports: strictly **`5`** (`sims_guest_abi_version`, `sims_guest_info`, `sims_guest_init`, `sims_guest_run`, `sims_guest_run_at`)
   - ARMv8.1+ LSE instructions: **`0`** (`llvm-objdump-16 -d`)
   - Max GLIBC symbol version: **`GLIBC_2.29`** (`<= 2.36`)
+
+### `M3` Full-Game Headless Parity & `LZ4-v2` Warm-Boot Verification (`2026-12-22`, `sims-arm64`)
+- **`sims-host` Cortex-A35 Release Build (`RUSTFLAGS="-C target-cpu=cortex-a35"`):**
+  - Binary size: `6.2 MiB` (`/srv/sims-cache/target/release/sims-host`).
+  - RK3326 Gates: **`MAX_GLIBC = GLIBC_2.34`** (`<= 2.36`), **`WASMTIME_REFS = 0`**, and `0` unguarded LSE instructions (`17` total LSE opcodes in `llvm-objdump-16 -d` are exclusively inside `compiler-builtins` runtime-dispatched `__aarch64_{cas,swp,ldadd}*` outline-atomics helpers guarded by `AT_HWCAP`).
+- **Test 1 — Cold-Boot Headless Parity (`--headless-frames 5 --profile-boot`, first run, `0` fixes needed):**
+  - Booted `ijl10.dll`, `gimexrtz.dll`, and `Sims.exe` (`25,617` functions, `hooks_available = 0x0`) in **`3.77 s`** with **`0` traps, `0` crashes** (`4,264,297` Win32 API calls, `1,026` checkpoints, `RSS = 104.0 MiB`).
+  - **`frame_0001.png` SHA-256:** `e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79` (**EXACT MATCH**).
+- **Test 2 — Full Neighborhood Boot + `LZ4-v2` `warmboot.snap` Capture (`--headless-seconds 65 --profile-boot`):**
+  - Background asset loader `tid=3` completed cleanly at **`t = 17.42 s`** (`exit_code = 0x0`).
+  - Initial `warmboot.snap` saved (`45.53 MiB` LZ4 / `125.24 MiB` raw = `2.75x`, `97.33 MiB` RAM) in `332.22 ms`; post-init auto-refresh saved **`51.90 MiB`** LZ4 (`159.16 MiB` raw = `3.07x`, `114.30 MiB` RAM across 689 runs, `SIMS1SNAP02`) in `625.90 ms` (`journal=27187940B:0x4910aa8d`).
+  - Full `65.14 s` run: `1,525` presented frames (`23.41 FPS avg` including full cold load), `0` traps, `0` crashes, `Audio mix_audio: 1,996 calls, 60.8 ms (0.1% of wall)`.
+- **Test 3 — `LZ4-v2` Warm-Boot Restore Roundtrip (`--snapshot warmboot.snap --headless-frames 5 --profile-boot`):**
+  - Restored `51.90 MiB` `LZ4-v2` -> `114.30 MiB` RAM (`2` threads, `mono=45647.5 ms`) in **`251.73 ms`** (`pre-entry ready in 280.18 ms`, `RSS = 246.4 MiB`).
+  - Resumed `tid=1` mid-function at **`0x00604a20`** (`esp=0x00efee4c`) + parked audio thread `tid=2` cleanly via `g_resume_entries[]` + cold `%resume_dispatch`.
+  - Presented **`63` Neighborhood frames in `1.30 s` (`48.46 FPS avg`, `20.6 ms/frame`)** on `sims-arm64` (even with non-PGO `minsize optsize` guest code!), streaming `Music/Modes/NhoodUS/nhood2.mp3` natively in LLVM IR (`30` `mix_audio` calls, `1.0 ms`, `0.1%` of wall) with **`0` traps and `0` crashes**.

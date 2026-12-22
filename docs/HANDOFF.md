@@ -13,6 +13,7 @@ Read these files in exact order before editing code or running builds:
 3. `docs/ARCHITECTURE.md` — Register-pinned LLVM IR (`fastcc`), SSA flags, zero-cost loop checkpoints, and ThinLTO + Clang PGO design.
 4. `docs/FINDINGS.md` — Distilled RK3326 hardware baseline, `Sims.exe` invariants, and LLVM IR benchmark/engineering findings.
 5. `docs/ORCHESTRATION.md` — Lead/worker delegation rules, verification gates, and mandatory doc-update cadence.
+6. `docs/POST_M4_HOOK_CATALOG.md` — Reference inventory of Bucket #1 (high-value algorithmic/NEON/host hooks to consider post-`M4`) vs Bucket #2 (obsolete scalar hooks replaced by LLVM IR + ThinLTO + PGO).
 
 ---
 
@@ -20,16 +21,19 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M0` (`DONE`) + `M1` (`DONE`) + `M2` (`DONE`)** -> **`M3` (`NEXT` — Full-game headless parity & `LZ4-v2` warm-boot on `sims-arm64`)**.
+- **Current Milestone:** **`M0` (`DONE`) + `M1` (`DONE`) + `M2` (`DONE`) + `M3` (`DONE`)** -> **`M4` (`NEXT` — Whole-program ThinLTO + Clang-16 PGO pipeline on `sims-arm64`)**.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
   - Complete `M2` LLVM 16 IR backend verified in `crates/compiler/src/llvm_backend/{abi.rs, ir.rs, flags.rs, lower.rs, lower_alu.rs, lower_bits_strings.rs, lower_fpu.rs, runtime_bridge.rs, build.rs, mod.rs, tests.rs, diff_tests_core.rs, diff_tests_x87.rs}` + `crates/compiler/src/bin/sims-compile.rs`:
     - `cargo clippy --workspace --all-targets -- -D warnings`: **`0` warnings**.
-    - `cargo test -p sims-compiler`: **`23` passed, `0` failed** (`209` core x86-32 ISA differential cases, `202` x87 FPU differential cases, Cortex-A35 ThinLTO gates, and `m2_seh_unwind_and_warmboot_resume` covering SEH unwind, `SIMS_RESUME_RESOLVE_VA` mid-function resume, and `sims_guest_run` WinMain stack args).
-    - Full `Sims.exe` + `gimex.dll` + `ijl10.dll` (`25,617` functions) emitted in **`6.76 s`** (`936.25 MiB` across 32 `.ll` shards) and ThinLTO-linked into `/srv/sims-cache/llvm-m2-build/libsims_guest.so` in **`296 s`**.
-    - RK3326 Binary Gates on full `libsims_guest.so`: **`.text = 20.54 MiB`** (`21,538,404` bytes, **4.46 MiB headroom** under 25.00 MiB), **`0` LSE instructions**, **`MAX_GLIBC = GLIBC_2.29`** (`<= 2.36`), strictly **5** `sims_guest_*` exports.
-  - `crates/runtime` & `crates/native-host`: clean Wasmtime-free native host/runtime passing all tests.
+    - `cargo test -p sims-compiler`: **`23` passed, `0` failed** (`209` core x86-32 ISA differential cases, `202` x87 FPU differential cases, Cortex-A35 ThinLTO gates, and `m2_seh_unwind_and_warmboot_resume`).
+    - Full `Sims.exe` + `gimex.dll` + `ijl10.dll` (`25,617` functions) emitted in **`6.76 s`** (`936.25 MiB` across 32 `.ll` shards) and ThinLTO-linked into `/srv/sims-cache/llvm-m2-build/libsims_guest.so` in **`296 s`** (`.text = 20.54 MiB`, `0` LSE, `GLIBC <= 2.29`, strictly `5` exports).
+  - **`M3` Full-Game Headless Parity & `LZ4-v2` Warm-Boot (100% PASSED on First Run):**
+    - `sims-host` Cortex-A35 release build (`/srv/sims-cache/target/release/sims-host`, `6.2 MiB`): `GLIBC <= 2.34`, `WASMTIME_REFS = 0`, `0` unguarded LSE instructions.
+    - Cold-boot headless (`--headless-frames 5`): `3.77 s`, `0` crashes, `0` traps, **`frame_0001.png` SHA-256 = `e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79` (EXACT)**.
+    - Neighborhood boot + `LZ4-v2` snapshot (`--headless-seconds 65`): `tid=3` loaded at `17.42 s`, `51.90 MiB` `SIMS1SNAP02` captured in `625.90 ms`, `0` crashes.
+    - Warm-boot restore roundtrip (`--snapshot warmboot.snap --headless-frames 5`): restored `114.30 MiB` RAM in **`251.73 ms`**, resumed `tid=1 @ 0x00604a20` + `tid=2` (streaming `nhood2.mp3` natively in LLVM IR), rendered **`63` Neighborhood frames in `1.30 s` (`48.46 FPS avg`)**, `0` crashes.
 - **GCP Spot VM (`sims-arm64`):** `--project=gtasa-arm64 --zone=us-central1-a` (`t2a-standard-4`, Debian 12 ARM64, `GLIBC 2.36`, `LLVM 16.0.6`, `/srv/sims-gamedata` read-only 3.3 GiB assets). Stopped (**`TERMINATED`**).
 - **Read-Only Sibling References (NEVER modify):**
   - `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-port` (legacy C-backend reference for `docs/OPCODE_INVENTORY.md`, x86/x87 edge cases, and `diff_tests*.rs` test vectors).
@@ -47,13 +51,10 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (`M3` -> `M5`)
+## 4. Next Steps (`M4` -> `M5`)
 
-1. **`M3` — Full-Game Headless Parity & `LZ4-v2` Warm-Boot on `sims-arm64`:**
-   - Start `sims-arm64` (note: `/srv/sims-cache/llvm-m2-build/libsims_guest.so` is already built on `/srv/sims-cache/`!).
-   - Build `sims-host` (`cargo build --release --bin sims-host`) and run `--headless-frames 5` against `/srv/sims-gamedata` + `/srv/sims-cache/llvm-m2-build/libsims_guest.so`.
-   - Verify bit-exact `frame_0001.png` SHA-256 = `e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79`, Neighborhood boot, `LZ4-v2` warm-boot capture + restore roundtrip, `MP3Decode fb=0`, and `0` crashes.
-2. **`M4` — Whole-Program ThinLTO + Clang-16 PGO Pipeline:**
-   - Run automated 2-pass PGO (`--pgo-generate` -> gameplay trace -> `llvm-profdata-16 merge` -> `--pgo-use`) targeting Cortex-A35 within `.text <= 25.00 MiB` and `0` LSE, and log before/after benchmarks in `docs/FINDINGS.md`.
-3. **`M5` — RG351MP Real-Hardware Benchmark & PortMaster Release:**
+1. **`M4` — Whole-Program ThinLTO + Clang-16 PGO Pipeline:**
+   - Start `sims-arm64` and run automated 2-pass PGO (`sims-compile --pgo-generate` -> `ninja` -> headless Neighborhood/gameplay trace collecting `.profraw` -> `llvm-profdata-16 merge` -> `sims-compile --pgo-use` -> `ninja -flto=thin`).
+   - Verify `.text <= 25.00 MiB`, `0` LSE, `GLIBC <= 2.36`, strictly `5` exports, bit-exact `frame_0001.png`, and warm-boot roundtrip; log before/after benchmarks in `docs/FINDINGS.md`.
+2. **`M5` — RG351MP Real-Hardware Benchmark & PortMaster Release:**
    - Package via `tools/package_portmaster.sh`, stage via atomic `.tmp` + `fsync` + read-back SHA-256, verify RG351MP `sims.log`, update all docs, and stop `sims-arm64`.
