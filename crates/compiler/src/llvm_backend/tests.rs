@@ -19,11 +19,243 @@ fn temp_test_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn has_tool(name: &str) -> bool {
+pub(super) fn has_tool(name: &str) -> bool {
     Command::new(name)
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Specification for one self-contained x86-32 / x87 differential test case.
+#[derive(Clone)]
+pub(super) struct DiffCase {
+    pub name: &'static str,
+    pub code: Vec<u8>,
+    pub regs: [u32; 16],
+    pub fp_control: u32,
+    pub fp_regs: [f64; 8],
+    pub mem_writes: Vec<(u32, Vec<u8>)>,
+    pub check_mem: Vec<(u32, u32)>,
+}
+
+impl DiffCase {
+    pub fn new(name: &'static str, code: Vec<u8>) -> Self {
+        let mut regs = [0u32; 16];
+        regs[abi::ESP as usize] = 0x1000;
+        regs[abi::TEB_BASE as usize] = 0x2000;
+        Self {
+            name,
+            code,
+            regs,
+            fp_control: abi::CONTROL_WORD_INIT,
+            fp_regs: [0.0; 8],
+            mem_writes: vec![(0x1000, vec![0; 4])],
+            check_mem: Vec::new(),
+        }
+    }
+}
+
+/// Observed post-execution architectural state for a single `DiffCase`.
+#[derive(Debug, Clone)]
+pub(super) struct CaseResult {
+    pub trapped: bool,
+    pub trap_code: u32,
+    pub regs: [u32; 16],
+    pub fp_control: u32,
+    pub fp_regs: [f64; 8],
+    pub mem: Vec<Vec<u8>>,
+}
+
+/// Compile all `cases` into a single 2-shard ThinLTO `libsims_guest.so` with `sync_flags_at_boundary`,
+/// run them in one C `dlopen` driver (64 KiB guest RAM per case, mock `RDTSC` helper ID 9),
+/// and return observed results in matching order. Returns `None` if `clang-16`/`ninja`/`llvm-as-16`
+/// are unavailable on the host.
+pub(super) fn run_llvm_diff_cases(
+    suite_name: &str,
+    cases: &[DiffCase],
+    checked_memory: bool,
+) -> Option<Vec<CaseResult>> {
+    if !has_tool("clang-16") || !has_tool("ninja") || !has_tool("llvm-as-16") {
+        return None;
+    }
+
+    let mut entries: Vec<(u32, &[u8])> = Vec::with_capacity(cases.len());
+    for (idx, case) in cases.iter().enumerate() {
+        let va = 0x0040_1000u32 + (idx as u32) * 0x100;
+        entries.push((va, case.code.as_slice()));
+    }
+    let (_, funcs) = decode_synthetic(&entries);
+
+    let config = LlvmBackendConfig {
+        shard_count: 2,
+        target_arch: TargetArch::HostNative,
+        enable_thin_lto: true,
+        pgo_profile_path: None,
+        checked_memory,
+        sync_flags_at_boundary: true,
+    };
+    let project = emit_from_discovered(
+        0x0040_1000,
+        &funcs,
+        &HashMap::new(),
+        0,
+        r#"{"suite":"diff"}"#,
+        vec![],
+        &config,
+    )
+    .expect("emit_from_discovered");
+
+    use std::fmt::Write as _;
+    let mut driver = String::with_capacity(4096 + cases.len() * 512);
+    driver.push_str(DRIVER_HEADER);
+    driver.push_str(
+        r#"
+static void on_helper(void *ctx, GuestCpu *cpu, uint8_t *mem, uint32_t id) {
+    (void)ctx; (void)mem;
+    if (id == 9u) {
+        /* Deterministic mock RDTSC for differential testing */
+        cpu->regs[0] = 0x12345678u;
+        cpu->regs[2] = 0x9abcdef0u;
+        return;
+    }
+    if (id == 10u) {
+        uint32_t leaf = cpu->regs[0];
+        if (leaf == 0u) {
+            cpu->regs[0] = 1u;
+            cpu->regs[3] = 0x68747541u;
+            cpu->regs[2] = 0x69746e65u;
+            cpu->regs[1] = 0x444d4163u;
+        } else if (leaf == 1u) {
+            cpu->regs[0] = 0x633u;
+            cpu->regs[3] = 0u;
+            cpu->regs[1] = 0u;
+            cpu->regs[2] = (1u << 0) | (1u << 4);
+        } else {
+            cpu->regs[0] = 0u; cpu->regs[1] = 0u; cpu->regs[2] = 0u; cpu->regs[3] = 0u;
+        }
+        return;
+    }
+    on_trap(ctx, cpu, 8u, id);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
+    int32_t (*init_fn)(const GuestHostCallbacks *) = dlsym(h, "sims_guest_init");
+    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run");
+    if (!init_fn || !run_fn) return 4;
+    GuestHostCallbacks cb = {
+        .abi_version = 1u,
+        .dispatch_import = on_import,
+        .cpu_helper = on_helper,
+        .trap = on_trap,
+    };
+    if (init_fn(&cb) != 0) return 5;
+    uint8_t *mem = malloc(0x10000u);
+    if (!mem) return 6;
+    GuestCpu cpu;
+"#,
+    );
+
+    for (idx, case) in cases.iter().enumerate() {
+        let va = 0x0040_1000u32 + (idx as u32) * 0x100;
+        let _ = writeln!(driver, "    {{ /* case {idx}: {} */", case.name);
+        driver.push_str("        memset(mem, 0, 0x10000u);\n");
+        driver.push_str("        memset(&cpu, 0, sizeof(cpu));\n");
+        driver.push_str("        g_last_trap_code = 0u; g_last_trap_va = 0u;\n");
+        driver.push_str("        cpu.host = &cb; cpu.mem_size = 0x10000u;\n");
+        let _ = writeln!(driver, "        cpu.fp_control = 0x{:08x}u;", case.fp_control);
+        for (r, &val) in case.regs.iter().enumerate() {
+            if val != 0 {
+                let _ = writeln!(driver, "        cpu.regs[{r}] = 0x{val:08x}u;");
+            }
+        }
+        for (f, &val) in case.fp_regs.iter().enumerate() {
+            let bits = val.to_bits();
+            if bits != 0 {
+                let _ = writeln!(
+                    driver,
+                    "        {{ uint64_t b = 0x{bits:016x}ULL; memcpy(&cpu.fp_regs[{f}], &b, 8); }}"
+                );
+            }
+        }
+        for (addr, bytes) in &case.mem_writes {
+            if !bytes.is_empty() {
+                driver.push_str("        { static const uint8_t d[] = {");
+                for b in bytes {
+                    let _ = write!(driver, "{b},");
+                }
+                let _ = writeln!(driver, "}}; memcpy(mem + 0x{addr:x}u, d, {}); }}", bytes.len());
+            }
+        }
+        let _ = writeln!(driver, "        run_fn(&cpu, mem, 0x{va:08x}u);");
+        let _ = writeln!(
+            driver,
+            "        printf(\"CASE {idx} %u %u\", cpu.abort_flag != 0u ? 1u : 0u, g_last_trap_code);"
+        );
+        driver.push_str("        for (int r = 0; r < 16; r++) printf(\" %08x\", cpu.regs[r]);\n");
+        driver.push_str("        printf(\" %08x\", cpu.fp_control);\n");
+        driver.push_str(
+            "        for (int f = 0; f < 8; f++) { uint64_t b = 0; memcpy(&b, &cpu.fp_regs[f], 8); printf(\" %016llx\", (unsigned long long)b); }\n",
+        );
+        for (addr, len) in &case.check_mem {
+            let _ = writeln!(
+                driver,
+                "        printf(\" \"); for (uint32_t k = 0; k < {len}u; k++) printf(\"%02x\", mem[0x{addr:x}u + k]);"
+            );
+        }
+        driver.push_str("        printf(\"\\n\");\n    }\n");
+    }
+
+    driver.push_str("    free(mem);\n    dlclose(h);\n    return 0;\n}\n");
+
+    let dir = temp_test_dir(suite_name);
+    let stdout = build_and_run_c_harness(&dir, &project, &driver);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut results = Vec::with_capacity(cases.len());
+    for (idx, line) in stdout.lines().filter(|l| l.starts_with("CASE ")).enumerate() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let trapped = parts[2] != "0";
+        let trap_code = parts[3].parse::<u32>().expect("trap_code");
+        let mut regs = [0u32; 16];
+        for r in 0..16 {
+            regs[r] = u32::from_str_radix(parts[4 + r], 16).expect("reg hex");
+        }
+        let fp_control = u32::from_str_radix(parts[20], 16).expect("fp_control hex");
+        let mut fp_regs = [0.0f64; 8];
+        for f in 0..8 {
+            let bits = u64::from_str_radix(parts[21 + f], 16).expect("fp_reg hex");
+            fp_regs[f] = f64::from_bits(bits);
+        }
+        let mut mem = Vec::with_capacity(cases[idx].check_mem.len());
+        for (m_idx, &(_, len)) in cases[idx].check_mem.iter().enumerate() {
+            let hex = parts[29 + m_idx];
+            assert_eq!(hex.len(), (len as usize) * 2);
+            let mut bytes = Vec::with_capacity(len as usize);
+            for c in 0..(len as usize) {
+                bytes.push(u8::from_str_radix(&hex[c * 2..c * 2 + 2], 16).expect("mem hex"));
+            }
+            mem.push(bytes);
+        }
+        results.push(CaseResult {
+            trapped,
+            trap_code,
+            regs,
+            fp_control,
+            fp_regs,
+            mem,
+        });
+    }
+    assert_eq!(
+        results.len(),
+        cases.len(),
+        "parsed {} results for {} cases in suite {suite_name}",
+        results.len(),
+        cases.len()
+    );
+    Some(results)
 }
 
 /// Decode one or more raw x86-32 functions mapped into `GuestMem` into `DiscoveredFunctions`.
@@ -311,6 +543,7 @@ fn m1_emit_and_verify_differential_and_cortex_a35_gates() {
         enable_thin_lto: true,
         pgo_profile_path: None,
         checked_memory: false,
+        sync_flags_at_boundary: false,
     };
 
     let project = emit_from_discovered(
@@ -541,6 +774,7 @@ fn m1_cortex_a35_codegen_inspection() {
         enable_thin_lto: false,
         pgo_profile_path: None,
         checked_memory: false,
+        sync_flags_at_boundary: false,
     };
     let proj = emit_from_discovered(
         0x0040_1000,

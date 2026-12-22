@@ -42,7 +42,7 @@ pub fn emit_build_ninja(
         "  command = $cc -std=c11 $common_flags -c $in -o $out\n",
         "  description = CC $out\n\n",
         "rule link_so\n",
-        "  command = $cc $common_flags $ldflags $in -o $out\n",
+        "  command = $cc $common_flags $ldflags $in -lm -o $out\n",
         "  description = LINK $out\n\n",
     ));
 

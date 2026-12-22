@@ -25,7 +25,7 @@ pub fn store_zsp(b: &mut FnBuilder, size: u8, res: &str) {
 }
 
 /// Store `AF` (auxiliary half-carry from bit 3 to bit 4: `((lhs ^ rhs ^ res) & 0x10) != 0`).
-fn store_af(b: &mut FnBuilder, size: u8, lhs: &str, rhs: &str, res: &str) {
+pub fn store_af(b: &mut FnBuilder, size: u8, lhs: &str, rhs: &str, res: &str) {
     let ty = int_ty(size);
     let x1 = b.tmp();
     let x2 = b.tmp();
@@ -336,7 +336,7 @@ pub fn emit_lahf(b: &mut FnBuilder) {
     b.write_reg(4, 1, &acc);
 }
 
-/// Pack current SSA flags into a 32-bit x86 EFLAGS value.
+/// Pack current SSA flags (plus preserved non-status bits in `%fl.upper`) into a 32-bit EFLAGS value.
 pub fn pack_eflags(b: &mut FnBuilder) -> String {
     let pack_bit = |b: &mut FnBuilder, flag: &str, mask: u32, acc: &str| {
         let v = b.tmp();
@@ -345,12 +345,16 @@ pub fn pack_eflags(b: &mut FnBuilder) -> String {
         b.line(&format!("{out} = or i32 {acc}, {v}"));
         out
     };
+    let upper = b.tmp();
+    let base = b.tmp();
     let cf = b.tmp();
     let af = b.tmp();
     let zf = b.tmp();
     let sf = b.tmp();
     let df = b.tmp();
     let of = b.tmp();
+    b.line(&format!("{upper} = load i32, ptr %fl.upper, align 4"));
+    b.line(&format!("{base} = or i32 {upper}, {}", abi::EFLAG_RESERVED1));
     b.line(&format!("{cf} = load i1, ptr %fl.cf, align 1"));
     b.line(&format!("{af} = load i1, ptr %fl.af, align 1"));
     b.line(&format!("{zf} = load i1, ptr %fl.zf, align 1"));
@@ -358,7 +362,7 @@ pub fn pack_eflags(b: &mut FnBuilder) -> String {
     b.line(&format!("{df} = load i1, ptr %fl.df, align 1"));
     b.line(&format!("{of} = load i1, ptr %fl.of, align 1"));
     let pf = load_pf(b);
-    let mut acc = format!("{}", abi::EFLAG_RESERVED1);
+    let mut acc = base;
     acc = pack_bit(b, &cf, abi::EFLAG_CF, &acc);
     acc = pack_bit(b, &pf, abi::EFLAG_PF, &acc);
     acc = pack_bit(b, &af, abi::EFLAG_AF, &acc);
@@ -369,7 +373,7 @@ pub fn pack_eflags(b: &mut FnBuilder) -> String {
     acc
 }
 
-/// Unpack a 32-bit x86 EFLAGS value into SSA flag slots.
+/// Unpack a 32-bit x86 EFLAGS value into SSA flag slots and preserve non-status bits in `%fl.upper`.
 pub fn unpack_eflags(b: &mut FnBuilder, eflags: &str) {
     let bit = |b: &mut FnBuilder, mask: u32| {
         let m = b.tmp();
@@ -378,6 +382,10 @@ pub fn unpack_eflags(b: &mut FnBuilder, eflags: &str) {
         b.line(&format!("{flag} = icmp ne i32 {m}, 0"));
         flag
     };
+    let upper = b.tmp();
+    // Preserve all bits outside CF|PF|AF|ZF|SF|DF|OF (0x0CD5)
+    b.line(&format!("{upper} = and i32 {eflags}, -3286"));
+    b.line(&format!("store i32 {upper}, ptr %fl.upper, align 4"));
     let cf = bit(b, abi::EFLAG_CF);
     let pf = bit(b, abi::EFLAG_PF);
     let af = bit(b, abi::EFLAG_AF);

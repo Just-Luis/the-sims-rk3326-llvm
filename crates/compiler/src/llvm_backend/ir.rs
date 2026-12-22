@@ -1,6 +1,7 @@
 //! Textual LLVM 16 opaque-pointer IR builder for Regs-First `fastcc %GuestState` (`ADR-006`).
 
 use crate::llvm_backend::abi;
+use crate::llvm_backend::flags;
 use crate::llvm_backend::TargetArch;
 use crate::x86::types::{MemOp, Operand};
 use std::collections::BTreeSet;
@@ -61,10 +62,22 @@ pub fn emit_shard_header(
          declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)\n\
          declare i8 @llvm.ctpop.i8(i8)\n\
          declare i32 @llvm.bswap.i32(i32)\n\
+         declare i8 @llvm.fshl.i8(i8, i8, i8)\n\
+         declare i16 @llvm.fshl.i16(i16, i16, i16)\n\
          declare i32 @llvm.fshl.i32(i32, i32, i32)\n\
+         declare i8 @llvm.fshr.i8(i8, i8, i8)\n\
+         declare i16 @llvm.fshr.i16(i16, i16, i16)\n\
          declare i32 @llvm.fshr.i32(i32, i32, i32)\n\
+         declare i16 @llvm.cttz.i16(i16, i1 immarg)\n\
          declare i32 @llvm.cttz.i32(i32, i1 immarg)\n\
-         declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n\n",
+         declare i16 @llvm.ctlz.i16(i16, i1 immarg)\n\
+         declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n\
+         declare double @llvm.fabs.f64(double)\n\
+         declare double @llvm.sqrt.f64(double)\n\
+         declare double @llvm.floor.f64(double)\n\
+         declare double @llvm.ceil.f64(double)\n\
+         declare double @llvm.trunc.f64(double)\n\
+         declare double @llvm.rint.f64(double)\n\n",
     );
 
     // Runtime bridge helpers defined in guest_rt.c (hidden visibility)
@@ -72,7 +85,20 @@ pub fn emit_shard_header(
         "declare hidden void @rt_dispatch_import(ptr, ptr, i32)\n\
          declare hidden void @rt_call_indirect(ptr, ptr, i32)\n\
          declare hidden void @rt_trap(ptr, i32, i32)\n\
-         declare hidden void @rt_cpu_helper(ptr, ptr, i32)\n\n",
+         declare hidden void @rt_cpu_helper(ptr, ptr, i32)\n\
+         declare hidden double @rt_round_ctrl(double, i32)\n\
+         declare hidden void @rt_fist_store16(ptr, ptr, i32)\n\
+         declare hidden void @rt_fist_store32(ptr, ptr, i32)\n\
+         declare hidden void @rt_fist_store64(ptr, ptr, i32)\n\
+         declare hidden double @rt_m80_load(ptr, ptr, i32)\n\
+         declare hidden void @rt_m80_store(ptr, ptr, i32, double)\n\
+         declare hidden void @rt_fnsave(ptr, ptr, i32)\n\
+         declare hidden void @rt_frstor(ptr, ptr, i32)\n\
+         declare hidden void @rt_fnstenv(ptr, ptr, i32)\n\
+         declare hidden void @rt_fldenv(ptr, ptr, i32)\n\
+         declare hidden void @rt_fxam(ptr)\n\
+         declare hidden void @rt_fprem(ptr, i32)\n\
+         declare hidden void @rt_fscale(ptr)\n\n",
     );
 
     // Cross-shard guest function declarations
@@ -101,22 +127,33 @@ pub fn int_ty(size: u8) -> &'static str {
     }
 }
 
+/// Operand byte width (`1 | 2 | 4`), defaulting to 4 for immediate-only forms.
+pub fn op_width(op: &Operand) -> u8 {
+    match op {
+        Operand::Reg { size, .. } => *size,
+        Operand::Mem(m) => m.size,
+        Operand::Imm(_) | Operand::St(_) => 4,
+    }
+}
+
 /// Per-function LLVM 16 IR builder using entry-block `alloca`s promoted by `mem2reg`/`SROA`.
 pub struct FnBuilder {
     pub out: String,
     next_tmp: u32,
     next_lbl: u32,
     pub checked_memory: bool,
+    pub sync_flags_at_boundary: bool,
     pub terminated: bool,
 }
 
 impl FnBuilder {
-    pub fn new(checked_memory: bool) -> Self {
+    pub fn new(checked_memory: bool, sync_flags_at_boundary: bool) -> Self {
         Self {
             out: String::with_capacity(4096),
             next_tmp: 0,
             next_lbl: 0,
             checked_memory,
+            sync_flags_at_boundary,
             terminated: false,
         }
     }
@@ -165,6 +202,7 @@ impl FnBuilder {
         self.line("%fl.af = alloca i1, align 1");
         self.line("%fl.df = alloca i1, align 1");
         self.line("%fl.pf_byte = alloca i8, align 1");
+        self.line("%fl.upper = alloca i32, align 4");
 
         // Unpack Regs-First inputs into GPR slots
         self.line("store i32 %in_eax, ptr %reg.0, align 4");
@@ -191,21 +229,30 @@ impl FnBuilder {
         self.line(&format!("store i32 {edi}, ptr %reg.7, align 4"));
 
         // Default flags (zero cost when overwritten before read)
-        self.line("store i1 false, ptr %fl.cf, align 1");
-        self.line("store i1 false, ptr %fl.zf, align 1");
-        self.line("store i1 false, ptr %fl.sf, align 1");
-        self.line("store i1 false, ptr %fl.of, align 1");
-        self.line("store i1 false, ptr %fl.af, align 1");
-        self.line("store i8 0, ptr %fl.pf_byte, align 1");
-        if needs_df_from_cpu {
+        if self.sync_flags_at_boundary {
             let f = self.load_cpu_reg(abi::FLAGS);
-            let m = self.tmp();
-            let df = self.tmp();
-            self.line(&format!("{m} = and i32 {f}, {}", abi::EFLAG_DF));
-            self.line(&format!("{df} = icmp ne i32 {m}, 0"));
-            self.line(&format!("store i1 {df}, ptr %fl.df, align 1"));
+            flags::unpack_eflags(self, &f);
         } else {
-            self.line("store i1 false, ptr %fl.df, align 1");
+            self.line("store i1 false, ptr %fl.cf, align 1");
+            self.line("store i1 false, ptr %fl.zf, align 1");
+            self.line("store i1 false, ptr %fl.sf, align 1");
+            self.line("store i1 false, ptr %fl.of, align 1");
+            self.line("store i1 false, ptr %fl.af, align 1");
+            self.line("store i8 0, ptr %fl.pf_byte, align 1");
+            self.line("store i32 0, ptr %fl.upper, align 4");
+            if needs_df_from_cpu {
+                let f = self.load_cpu_reg(abi::FLAGS);
+                let m = self.tmp();
+                let df = self.tmp();
+                let upper = self.tmp();
+                self.line(&format!("{m} = and i32 {f}, {}", abi::EFLAG_DF));
+                self.line(&format!("{df} = icmp ne i32 {m}, 0"));
+                self.line(&format!("store i1 {df}, ptr %fl.df, align 1"));
+                self.line(&format!("{upper} = and i32 {f}, -3286"));
+                self.line(&format!("store i32 {upper}, ptr %fl.upper, align 4"));
+            } else {
+                self.line("store i1 false, ptr %fl.df, align 1");
+            }
         }
 
         self.line(&format!("br label %bb_{entry_va:08x}"));
@@ -349,6 +396,51 @@ impl FnBuilder {
             "{p} = getelementptr inbounds double, ptr {base}, i64 {idx64}"
         ));
         self.line(&format!("store double {val}, ptr {p}, align 8"));
+        self.mark_fpu_dirty();
+    }
+
+    pub fn load_fp_control(&mut self) -> String {
+        let p = self.cpu_field_ptr(abi::CPU_OFF_FP_CONTROL);
+        let v = self.tmp();
+        self.line(&format!("{v} = load i32, ptr {p}, align 4"));
+        v
+    }
+
+    pub fn store_fp_control(&mut self, val: &str) {
+        let p = self.cpu_field_ptr(abi::CPU_OFF_FP_CONTROL);
+        self.line(&format!("store i32 {val}, ptr {p}, align 4"));
+    }
+
+    pub fn mark_fpu_dirty(&mut self) {
+        let p = self.cpu_field_ptr(abi::CPU_OFF_FPU_DIRTY);
+        self.line(&format!("store i32 1, ptr {p}, align 4"));
+    }
+
+    /// Spill GPRs, invoke `@rt_trap(ptr %cpu, i32 code, i32 va)`, and return `%GuestState`.
+    pub fn emit_trap(&mut self, code: u32, va: u32) {
+        self.spill_gprs_to_cpu();
+        self.line(&format!(
+            "call void @rt_trap(ptr %cpu, i32 {code}, i32 {va})"
+        ));
+        self.emit_ret_state();
+    }
+
+    /// When `checked_memory` is enabled, branch to early return if a C runtime helper set `abort_flag`.
+    pub fn emit_abort_check(&mut self) {
+        if !self.checked_memory {
+            return;
+        }
+        let p = self.cpu_field_ptr(abi::CPU_OFF_ABORT_FLAG);
+        let fl = self.tmp();
+        let ab = self.tmp();
+        let trap_lbl = self.lbl("rt_abort");
+        let ok_lbl = self.lbl("rt_ok");
+        self.line(&format!("{fl} = load i32, ptr {p}, align 4"));
+        self.line(&format!("{ab} = icmp ne i32 {fl}, 0"));
+        self.line(&format!("br i1 {ab}, label %{trap_lbl}, label %{ok_lbl}"));
+        self.label(&trap_lbl);
+        self.emit_ret_state();
+        self.label(&ok_lbl);
     }
 
     // --- Guest memory & effective address helpers ---
@@ -441,6 +533,18 @@ impl FnBuilder {
         let p = self.mem_ptr(va, u32::from(size), insn_va);
         let ty = int_ty(size);
         self.line(&format!("store {ty} {val}, ptr {p}, align 1"));
+    }
+
+    pub fn load_mem_i64(&mut self, va: &str, insn_va: u32) -> String {
+        let p = self.mem_ptr(va, 8, insn_va);
+        let v = self.tmp();
+        self.line(&format!("{v} = load i64, ptr {p}, align 1"));
+        v
+    }
+
+    pub fn store_mem_i64(&mut self, va: &str, val: &str, insn_va: u32) {
+        let p = self.mem_ptr(va, 8, insn_va);
+        self.line(&format!("store i64 {val}, ptr {p}, align 1"));
     }
 
     pub fn load_mem_f32(&mut self, va: &str, insn_va: u32) -> String {
@@ -587,6 +691,10 @@ impl FnBuilder {
 
     /// Pack current GPRs + `%cpu` + `%mem` into a `%GuestState` aggregate and emit `ret`.
     pub fn emit_ret_state(&mut self) {
+        if self.sync_flags_at_boundary {
+            let ef = flags::pack_eflags(self);
+            self.store_cpu_reg(abi::FLAGS, &ef);
+        }
         let [eax, ecx, edx, ebx, sp_bp, si_di] = self.pack_call_args();
         let s0 = self.tmp();
         let s1 = self.tmp();

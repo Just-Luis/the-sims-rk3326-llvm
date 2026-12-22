@@ -40,6 +40,9 @@ pub struct LlvmBackendConfig {
     pub enable_thin_lto: bool,
     pub pgo_profile_path: Option<String>,
     pub checked_memory: bool,
+    /// When `true` (ISA differential test mode), unpack/pack `cpu->regs[FLAGS]` at function
+    /// entry/exit so tests can inspect every EFLAGS bit. Always `false` in production builds.
+    pub sync_flags_at_boundary: bool,
 }
 
 impl Default for LlvmBackendConfig {
@@ -50,6 +53,7 @@ impl Default for LlvmBackendConfig {
             enable_thin_lto: true,
             pgo_profile_path: None,
             checked_memory: false,
+            sync_flags_at_boundary: false,
         }
     }
 }
@@ -163,6 +167,7 @@ pub fn emit_from_discovered(
             known_funcs: &known_funcs,
             iat_by_va,
             checked_memory: config.checked_memory,
+            sync_flags_at_boundary: config.sync_flags_at_boundary,
             external_calls: BTreeSet::new(),
         };
         let mut defined = BTreeSet::new();

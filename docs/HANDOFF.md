@@ -20,7 +20,7 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M0` (`DONE`) + `M1` (`DONE`)** -> **`M2` (`NEXT`)**.
+- **Current Milestone:** **`M0` (`DONE`) + `M1` (`DONE`)** -> **`M2` (`DOING` — 5 parallel DeepSeek briefs ready)**.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
@@ -47,12 +47,15 @@ Read these files in exact order before editing code or running builds:
 
 ## 4. Next Steps
 
-1. **`M2` DeepSeek Delegation Briefs (Start Here):**
-   - Generate the 5 copy-paste-ready Markdown briefs under `docs/briefs/` (using the verified `M1` `ir.rs`/`flags.rs`/`lower.rs` reference implementations and adapting the battle-tested edge-case vectors from read-only `the-sims-rk3326-port/crates/compiler/src/c_backend/diff_tests*.rs`):
-     - `docs/briefs/m2_batch1_alu_data.md`
-     - `docs/briefs/m2_batch2_bits_shifts_strings.md`
-     - `docs/briefs/m2_batch3_x87_fpu.md`
-     - `docs/briefs/m2_batch4_diff_tests_core.md`
-     - `docs/briefs/m2_batch5_diff_tests_x87_edge.md`
-2. **`M2` Lead-Agent Integration & Architecture:**
-   - Implement SEH unwind (`fs:[0]` + `ACTUAL_RETURN_UNWIND = 0xFFFF_FFFE`), warm-boot mid-function resume (`g_resume_entries[]` / `sims_guest_run_at`), `sims-compiler` CLI binary to emit the full `25,617`-function `Sims.exe` + `gimexrtz.dll` + `ijl10.dll` LLVM IR project, integrate DeepSeek batches, and pass full ISA/x87 differential + full-binary emit/link gates on `sims-arm64`.
+1. **`M2` Parallel DeepSeek Briefs (Staged — Ready to Run Simultaneously on 5 DeepSeek Agents):**
+   - Shared M2 prep already committed: LLVM intrinsics + 13 x87 architectural helpers + libm transcendentals `1..=8` + `CPUID`/`RDTSC` in `runtime_bridge.rs` + `-lm` in `build.rs` + `sync_flags_at_boundary` + `run_llvm_diff_cases` shared differential test harness in `tests.rs`.
+   - 5 completely independent briefs under `docs/briefs/`:
+     - `docs/briefs/m2_batch1_alu_data.md` -> `crates/compiler/src/llvm_backend/lower_alu.rs`
+     - `docs/briefs/m2_batch2_bits_shifts_strings.md` -> `crates/compiler/src/llvm_backend/lower_bits_strings.rs`
+     - `docs/briefs/m2_batch3_x87_fpu.md` -> `crates/compiler/src/llvm_backend/lower_fpu.rs`
+     - `docs/briefs/m2_batch4_diff_tests_core.md` -> `crates/compiler/src/llvm_backend/diff_tests_core.rs`
+     - `docs/briefs/m2_batch5_diff_tests_x87.md` -> `crates/compiler/src/llvm_backend/diff_tests_x87.rs`
+2. **`M2` Lead-Agent Integration & Architecture (Once DeepSeek Outputs Return):**
+   - Review & integrate all 5 drop-in modules into `lower.rs` / `mod.rs`.
+   - Implement SEH unwind (`fs:[0]` + `ACTUAL_RETURN_UNWIND = 0xFFFF_FFFE`), warm-boot mid-function resume (`g_resume_entries[]` / `sims_guest_run_at`), `sims-host` `dispatch_import` target_va contract & FPU TEB sync, and `sims-compile` CLI binary to emit the full `25,617`-function `Sims.exe` + `gimexrtz.dll` + `ijl10.dll` LLVM IR project.
+   - Boot `sims-arm64`, verify full ISA/x87 differential suites + full `25,617`-fn emit/link + RK3326 binary gates (`.text <= 25 MiB`, `0` LSE, `GLIBC <= 2.36`, strictly 5 exports), update docs, push, and stop `sims-arm64`.

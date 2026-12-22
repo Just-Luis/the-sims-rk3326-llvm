@@ -12,7 +12,7 @@
 use crate::frontend::blocks::Block;
 use crate::llvm_backend::abi;
 use crate::llvm_backend::flags;
-use crate::llvm_backend::ir::{int_ty, FnBuilder};
+use crate::llvm_backend::ir::{int_ty, op_width, FnBuilder};
 use crate::x86::types::{Insn, Mnem, Operand};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -22,17 +22,9 @@ pub struct LowerCtx<'a> {
     /// Maps static IAT slot VA -> 0-based IAT import index (`dispatch_import` argument).
     pub iat_by_va: &'a HashMap<u32, u32>,
     pub checked_memory: bool,
+    pub sync_flags_at_boundary: bool,
     /// Collects all external `@fn_XXXXXXXX` symbols referenced in this shard.
     pub external_calls: BTreeSet<u32>,
-}
-
-/// Operand byte width (`1 | 2 | 4`), defaulting to 4 for immediate-only forms.
-fn op_width(op: &Operand) -> u8 {
-    match op {
-        Operand::Reg { size, .. } => *size,
-        Operand::Mem(m) => m.size,
-        Operand::Imm(_) | Operand::St(_) => 4,
-    }
 }
 
 /// Check whether a function touches the direction flag (`DF`).
@@ -60,7 +52,7 @@ pub fn lower_function(
     block_index: &HashMap<u32, usize>,
     ctx: &mut LowerCtx<'_>,
 ) -> String {
-    let mut b = FnBuilder::new(ctx.checked_memory);
+    let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
     b.begin_function(entry_va, function_uses_df(blocks));
 
     for block in blocks {
