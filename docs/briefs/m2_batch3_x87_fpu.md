@@ -5,16 +5,19 @@
 
 ---
 
-## 1. Your Deliverable
+## 1. Your Deliverables (2 Outputs Required)
 
-Write the complete, drop-in Rust source file `crates/compiler/src/llvm_backend/lower_fpu.rs` implementing:
+Produce **two clearly separated outputs**:
 
-```rust
-pub fn lower_fpu_insn(b: &mut FnBuilder, insn: &Insn)
-```
+1. **Drop-in Rust File (`crates/compiler/src/llvm_backend/lower_fpu.rs`):**
+   Complete, drop-in Rust source implementing:
+   ```rust
+   pub fn lower_fpu_insn(b: &mut FnBuilder, insn: &Insn)
+   ```
+   This replaces the partial `M1` `lower_fpu_ref` in `lower.rs` and must cover **100% of all 463 distinct x87 FPU forms found in `Sims.exe` + full x87 architectural instructions** (`0xD8..=0xDF` memory & register forms), inside a single ` ```rust ... ``` ` code block.
 
-This replaces the partial `M1` `lower_fpu_ref` in `lower.rs` and must cover **100% of all 463 distinct x87 FPU forms found in `Sims.exe` + full x87 architectural instructions** (`0xD8..=0xDF` memory & register forms).
-Output **only** the complete Rust source file inside a single ` ```rust ... ``` ` code block.
+2. **Brief Report Markdown (`docs/briefs/reports/m2_batch3_x87_fpu_report.md`):**
+   A concise, structured Markdown report inside a single ` ```markdown ... ``` ` code block (see §7 for required sections: decisions, findings, edge cases, assumptions, and verification data).
 
 ---
 
@@ -314,3 +317,13 @@ Full register dispatch (`raw = ((esc as u32) << 8) | (modrm as u32)`):
 - **Hex Float Literals:** For non-integer constants (`fldl2t`, `fldl2e`, `fldpi`, `fldlg2`, `fldln2`), use `format!("0x{:016X}", val.to_bits())` so `llvm-as-16` parses exact bit-identical IEEE 754 doubles!
 - **Never Emit Invalid Float Constants:** Use `"0.0"`, `"1.0"`, or `"0x..."` — NEVER `"0"` or `"1"` for `double`.
 - **Zero Clippy Warnings:** Must compile cleanly under `cargo clippy --workspace --all-targets -- -D warnings`.
+
+---
+
+## 7. Required Report Format (`docs/briefs/reports/m2_batch3_x87_fpu_report.md`)
+
+After the Rust code block, output a ` ```markdown ... ``` ` block formatted for `docs/briefs/reports/m2_batch3_x87_fpu_report.md` containing:
+1. **Opcode Coverage Matrix:** Every `(esc, reg_field)` memory form and every `0xD8..=0xDF` register form implemented (including whether optional `fcomi*`/`fucomi*` forms were included).
+2. **Design Decisions:** Key lowering choices (e.g., inline LLVM IR vs `@rt_*` helper routing, `fpu_dirty` tracking, `emit_abort_check` placement, exact IEEE hex float constant encoding).
+3. **Findings & Edge Cases:** Explicit confirmation of reversed `0xDC`/`0xDE` `fsub`/`fsubr`/`fdiv`/`fdivr` operand directions, `~0x4700` C0–C3 clearing, `~0x80FF` `fnclex` mask, `fld st(i)` load-before-push ordering, and `fstp` pop ordering.
+4. **Assumptions & Verification Checklist:** Any unimplemented obscure x87 opcodes (if any trap via `TRAP_UNREACHABLE`) and exact verification focus points for `sims-arm64`.

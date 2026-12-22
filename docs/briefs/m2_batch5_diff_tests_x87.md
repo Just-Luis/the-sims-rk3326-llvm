@@ -5,11 +5,15 @@
 
 ---
 
-## 1. Your Deliverable
+## 1. Your Deliverables (2 Outputs Required)
 
-Write the complete, drop-in Rust test module `crates/compiler/src/llvm_backend/diff_tests_x87.rs` (wired into `mod.rs` as `#[cfg(test)] mod diff_tests_x87;`) testing **all x87 FPU instructions, rounding modes, integer saturation/indefinite values, reversed `DC`/`DE` register arithmetic, 80-bit `m80` extended floats, `fnsave`/`frstor`/`fnstenv`/`fldenv`, transcendentals, `fscale`/`fprem`/`fprem1`, and an all-ISA ThinLTO Cortex-A35 binary gate**.
+Produce **two clearly separated outputs**:
 
-Output **only** the complete Rust source file inside a single ` ```rust ... ``` ` code block.
+1. **Drop-in Rust Test Module (`crates/compiler/src/llvm_backend/diff_tests_x87.rs`):**
+   Complete, drop-in Rust test module (wired into `mod.rs` as `#[cfg(test)] mod diff_tests_x87;`) testing **all x87 FPU instructions, rounding modes, integer saturation/indefinite values, reversed `DC`/`DE` register arithmetic, 80-bit `m80` extended floats, `fnsave`/`frstor`/`fnstenv`/`fldenv`, transcendentals, `fscale`/`fprem`/`fprem1`, and an all-ISA ThinLTO Cortex-A35 binary gate**, inside a single ` ```rust ... ``` ` code block.
+
+2. **Brief Report Markdown (`docs/briefs/reports/m2_batch5_diff_tests_x87_report.md`):**
+   A concise, structured Markdown report inside a single ` ```markdown ... ``` ` code block (see §5 for required sections: decisions, findings, test vector counts, edge cases covered, and verification notes).
 
 ---
 
@@ -142,3 +146,13 @@ pub(super) fn run_llvm_diff_cases(
 - **Double-check every single x87 opcode byte encoding** (especially ModRM memory encodings: `[edx]` = `mod=00, rm=2`; `[ecx]` = `mod=00, rm=1`; `[ebx]` = `mod=00, rm=3`; so `fnstenv [edx]` = `D9 32` (`reg=6, rm=2`), `fldenv [edx]` = `D9 22` (`reg=4, rm=2`), `fnsave [edx]` = `DD 32` (`reg=6, rm=2`), `frstor [edx]` = `DD 22` (`reg=4, rm=2`), `fld tbyte [ecx]` = `DB 29` (`reg=5, rm=1`), `fstp tbyte [edx]` = `DB 3A` (`reg=7, rm=2`), `fistp dword [edx]` = `DB 1A` (`reg=3, rm=2`)!).
 - **Every `#[test]` starts with `let Some(res) = run_llvm_diff_cases(...) else { return; };`** so offline Windows runs skip gracefully.
 - **Zero Clippy Warnings:** Must compile cleanly under `cargo clippy --workspace --all-targets -- -D warnings`.
+
+---
+
+## 5. Required Report Format (`docs/briefs/reports/m2_batch5_diff_tests_x87_report.md`)
+
+After the Rust code block, output a ` ```markdown ... ``` ` block formatted for `docs/briefs/reports/m2_batch5_diff_tests_x87_report.md` containing:
+1. **Test Matrix & Counts:** Each `#[test]` function name, total `DiffCase` count, and every x87 opcode family/rounding mode/helper covered.
+2. **Design Decisions:** Tolerances chosen (`exact` vs `1e-12` vs `1e-15`), `m80` test bit patterns, and stack-wrap (`FP_TOP`) assertions.
+3. **Findings & Edge-Case Verification Data:** Hand-computed expected values & opcode byte derivations for reversed `0xDC`/`0xDE` sub/div, `fist` saturation + IE bit 0, `fxam` C0–C3 bit masks, `fscale` overflow/underflow/NaN, `fprem` vs `fprem1`, and 108-byte `fnsave`/`frstor` slot order.
+4. **Known Risks / Review Focus:** Any platform/libm rounding subtleties on ARM64 Linux (`glibc 2.36`) the Lead Agent should watch for on `sims-arm64`.

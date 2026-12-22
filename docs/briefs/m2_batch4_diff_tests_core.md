@@ -5,11 +5,15 @@
 
 ---
 
-## 1. Your Deliverable
+## 1. Your Deliverables (2 Outputs Required)
 
-Write the complete, drop-in Rust test module `crates/compiler/src/llvm_backend/diff_tests_core.rs` (wired into `mod.rs` as `#[cfg(test)] mod diff_tests_core;`) testing **every single x86-32 ALU, Data, Shift, Rotate, Bit, Conditional, String (`REP`/`REPE`/`REPNE`), `CPUID`, and `RDTSC` instruction** end-to-end through LLVM 16 IR emission, `llvm-as-16`, `opt-16 -passes=verify`, `ninja` (`clang-16` + `ld.lld-16` + `-flto=thin`), and `dlopen` execution!
+Produce **two clearly separated outputs**:
 
-Output **only** the complete Rust source file inside a single ` ```rust ... ``` ` code block.
+1. **Drop-in Rust Test Module (`crates/compiler/src/llvm_backend/diff_tests_core.rs`):**
+   Complete, drop-in Rust test module (wired into `mod.rs` as `#[cfg(test)] mod diff_tests_core;`) testing **every single x86-32 ALU, Data, Shift, Rotate, Bit, Conditional, String (`REP`/`REPE`/`REPNE`), `CPUID`, and `RDTSC` instruction** end-to-end through LLVM 16 IR emission, `llvm-as-16`, `opt-16 -passes=verify`, `ninja` (`clang-16` + `ld.lld-16` + `-flto=thin`), and `dlopen` execution, inside a single ` ```rust ... ``` ` code block.
+
+2. **Brief Report Markdown (`docs/briefs/reports/m2_batch4_diff_tests_core_report.md`):**
+   A concise, structured Markdown report inside a single ` ```markdown ... ``` ` code block (see §5 for required sections: decisions, findings, test vector counts, edge cases covered, and verification notes).
 
 ---
 
@@ -129,3 +133,13 @@ Every single assertion MUST be hand-verified mathematically for 100% x86-32 accu
 - **Double-check every single x86 opcode byte encoding** (especially ModRM `reg`/`rm` direction: remember `0x87 0xCA` is `xchg edx, ecx`, `0x0F 0xB1 0xD1` is `cmpxchg ecx, edx`, `0x0F 0xC1 0xC8` is `xadd eax, ecx`, `0xD2 C0/C8/D0/D8` is `rol/ror/rcl/rcr al, cl`!).
 - **Every `#[test]` starts with `let Some(res) = run_llvm_diff_cases(...) else { return; };`** so offline Windows runs skip gracefully while `sims-arm64` executes every single case.
 - **Zero Clippy Warnings:** Must compile cleanly under `cargo clippy --workspace --all-targets -- -D warnings`.
+
+---
+
+## 5. Required Report Format (`docs/briefs/reports/m2_batch4_diff_tests_core_report.md`)
+
+After the Rust code block, output a ` ```markdown ... ``` ` block formatted for `docs/briefs/reports/m2_batch4_diff_tests_core_report.md` containing:
+1. **Test Matrix & Counts:** Each `#[test]` function name, total `DiffCase` count, and every mnemonic/width/flag mask covered.
+2. **Design Decisions:** How multi-instruction sequences, flag masks, memory layouts (`0x0000..0xFFFF`), and trap assertions were structured.
+3. **Findings & Edge-Case Verification Data:** Hand-computed expected values & opcode byte derivations for tricky cases (e.g., `adc`/`sbb` `-1 + CF=1`, `idiv` high-bit `EAX` & `#DE`, `popfw` upper bits, `bt` mem+reg positive/negative bit offsets, `rcl`/`rcr` mod `9/17/33`, mid-REP OOB at `0xFFFC`).
+4. **Known Risks / Review Focus:** Any undefined x86 flag bits intentionally masked out and anything the Lead Agent should inspect if a case fails on `sims-arm64`.

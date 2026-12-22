@@ -5,16 +5,19 @@
 
 ---
 
-## 1. Your Deliverable
+## 1. Your Deliverables (2 Outputs Required)
 
-Write the complete, drop-in Rust source file `crates/compiler/src/llvm_backend/lower_alu.rs` implementing:
+Produce **two clearly separated outputs**:
 
-```rust
-pub fn lower_alu_data_insn(b: &mut FnBuilder, insn: &Insn) -> bool
-```
+1. **Drop-in Rust File (`crates/compiler/src/llvm_backend/lower_alu.rs`):**
+   Complete, drop-in Rust source implementing:
+   ```rust
+   pub fn lower_alu_data_insn(b: &mut FnBuilder, insn: &Insn) -> bool
+   ```
+   Return `true` for every mnemonic listed in §2 (and `false` for all other `Mnem` variants), inside a single ` ```rust ... ``` ` code block.
 
-Return `true` for every mnemonic listed in §2 (and `false` for all other `Mnem` variants).
-Output **only** the complete Rust source file inside a single ` ```rust ... ``` ` code block.
+2. **Brief Report Markdown (`docs/briefs/reports/m2_batch1_alu_data_report.md`):**
+   A concise, structured Markdown report inside a single ` ```markdown ... ``` ` code block (see §7 for required sections: decisions, findings, edge cases, assumptions, and verification data).
 
 ---
 
@@ -225,3 +228,13 @@ Mnem::Add => {
 - **Valid SSA & CFG:** Every basic block ends with a terminator; no instruction after a terminator; no `i64::MIN / -1` UB; every `tmp()` defined before use and dominates all uses.
 - **Zero Clippy Warnings:** Must compile cleanly under `cargo clippy --workspace --all-targets -- -D warnings`.
 - **No `unsafe`, no external crates, no `unwrap()` panics on valid decoded x86.**
+
+---
+
+## 7. Required Report Format (`docs/briefs/reports/m2_batch1_alu_data_report.md`)
+
+After the Rust code block, output a ` ```markdown ... ``` ` block formatted for `docs/briefs/reports/m2_batch1_alu_data_report.md` containing:
+1. **Coverage Summary Table:** Every mnemonic handled (21/21), supported widths (`8/16/32`), operand forms, and flags updated/preserved.
+2. **Design Decisions:** Key IR lowering choices (e.g., `Adc`/`Sbb` overflow/AF formulation, `Div`/`Idiv` `#DE` trap ordering, `Xchg`/`Xadd`/`Cmpxchg` single-EA caching, `Popfw` upper-bit preservation).
+3. **Findings & Edge Cases:** Any subtle x86-32 semantics, LLVM 16 SSA/dominance/CFG invariants, or decoder quirks encountered.
+4. **Assumptions & Verification Checklist:** Exact items the Lead Agent should double-check during review and on `sims-arm64` (`llvm-as-16` / `opt-16 -passes=verify` / `diff_tests_core`).

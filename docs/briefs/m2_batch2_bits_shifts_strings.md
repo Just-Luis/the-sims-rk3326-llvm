@@ -5,20 +5,23 @@
 
 ---
 
-## 1. Your Deliverable
+## 1. Your Deliverables (2 Outputs Required)
 
-Write the complete, drop-in Rust source file `crates/compiler/src/llvm_backend/lower_bits_strings.rs` implementing:
+Produce **two clearly separated outputs**:
 
-```rust
-pub fn lower_bits_strings_insn(
-    b: &mut FnBuilder,
-    insn: &Insn,
-    block_index: &HashMap<u32, usize>,
-) -> bool
-```
+1. **Drop-in Rust File (`crates/compiler/src/llvm_backend/lower_bits_strings.rs`):**
+   Complete, drop-in Rust source implementing:
+   ```rust
+   pub fn lower_bits_strings_insn(
+       b: &mut FnBuilder,
+       insn: &Insn,
+       block_index: &HashMap<u32, usize>,
+   ) -> bool
+   ```
+   Return `true` for every mnemonic listed in §2 (and `false` for all other `Mnem` variants), inside a single ` ```rust ... ``` ` code block.
 
-Return `true` for every mnemonic listed in §2 (and `false` for all other `Mnem` variants).
-Output **only** the complete Rust source file inside a single ` ```rust ... ``` ` code block.
+2. **Brief Report Markdown (`docs/briefs/reports/m2_batch2_bits_shifts_strings_report.md`):**
+   A concise, structured Markdown report inside a single ` ```markdown ... ``` ` code block (see §7 for required sections: decisions, findings, edge cases, assumptions, and verification data).
 
 ---
 
@@ -273,3 +276,13 @@ b.line(&format!("{is_zero} = icmp eq i32 {cnt}, 0"));
 - **Zero Poison/UB:** Never shift `iN` by `>= N`. Never pass `0` to `cttz`/`ctlz` with `is_zero_poison = true` without branching on `src != 0`.
 - **Valid SSA & CFG:** Every block ends with a terminator; after any internal branch/loop, finish at a merge `b.label(&done_lbl)` (except `Jcxz` which sets `b.terminated = true`).
 - **Zero Clippy Warnings:** Must compile cleanly under `cargo clippy --workspace --all-targets -- -D warnings`.
+
+---
+
+## 7. Required Report Format (`docs/briefs/reports/m2_batch2_bits_shifts_strings_report.md`)
+
+After the Rust code block, output a ` ```markdown ... ``` ` block formatted for `docs/briefs/reports/m2_batch2_bits_shifts_strings_report.md` containing:
+1. **Coverage Summary Table:** Every mnemonic handled (24/24), supported widths, `REP`/`REPE`/`REPNE` modes, and flags updated/preserved.
+2. **Design Decisions:** Key IR lowering choices (e.g., poison-free shift widening, `Rcl`/`Rcr` `i64` closed-form vs loop, `Bt*` mem+reg signed bit-offset walk, native IR string loop structure & mid-REP OOB fault ordering).
+3. **Findings & Edge Cases:** Zero-count flag preservation, `Bsf`/`Bsr` zero-source destination preservation, `Shld`/`Shrd` 16-bit vs 32-bit shift bounds, and LLVM CFG/terminator notes.
+4. **Assumptions & Verification Checklist:** Exact items the Lead Agent should double-check during review and on `sims-arm64`.
