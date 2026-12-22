@@ -109,6 +109,7 @@ pub fn emit_guest_rt_h(checked_memory: bool) -> String {
 
 #define SIMS_CS_MIRROR_MAGIC 0x{cs_magic:08x}u
 #define SIMS_HOOK_IAT_SHIMS  0x{h_iat:08x}u
+#define SIMS_API_BASE        0x{api_base:08x}u
 
 typedef struct GuestCpu GuestCpu;
 typedef void (*GuestFnPtr)(GuestCpu *cpu, uint8_t *mem);
@@ -187,6 +188,7 @@ static inline uint32_t rt_get_pf(uint32_t b) {{
 "#,
         cs_magic = abi::CS_MIRROR_MAGIC,
         h_iat = abi::SIMS_HOOK_IAT_SHIMS,
+        api_base = abi::API_BASE,
         trap_oob = abi::TRAP_MEM_OOB,
     )
 }
@@ -341,19 +343,35 @@ pub fn emit_guest_rt_c(
         abi::API_END,
     );
 
-    s.push_str("typedef struct { uint32_t api_va; uint32_t kind; } GuestShimEntry;\n");
-    s.push_str("static const GuestShimEntry g_shim_api_entries[] = {\n");
+    let max_shim_slot = shim_api_entries
+        .iter()
+        .filter(|&&(va, _)| va >= abi::API_BASE && (va - abi::API_BASE).is_multiple_of(4))
+        .map(|&(va, _)| ((va - abi::API_BASE) / 4) as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut shim_slot_table = vec![0u8; max_shim_slot];
     for &(va, kind) in shim_api_entries {
-        let _ = writeln!(s, "    {{ 0x{va:08x}u, {kind}u }},");
+        if va >= abi::API_BASE && (va - abi::API_BASE).is_multiple_of(4) {
+            let slot = ((va - abi::API_BASE) / 4) as usize;
+            shim_slot_table[slot] = kind.saturating_add(1);
+        }
     }
-    if shim_api_entries.is_empty() {
-        s.push_str("    { 0u, 0u },\n");
+    s.push_str("static const uint8_t g_shim_kind_by_slot[] = {\n");
+    for chunk in shim_slot_table.chunks(16) {
+        s.push_str("    ");
+        for &tag in chunk {
+            let _ = write!(s, "{tag}u, ");
+        }
+        s.push('\n');
+    }
+    if shim_slot_table.is_empty() {
+        s.push_str("    0u\n");
     }
     s.push_str("};\n");
     let _ = writeln!(
         s,
-        "static const uint32_t g_shim_api_count = {}u;\n",
-        shim_api_entries.len()
+        "static const uint32_t g_shim_slot_count = {}u;\n",
+        shim_slot_table.len()
     );
 
     s.push_str(
@@ -1147,40 +1165,40 @@ DEFINE_IAT_SHIM(leave_cs, 1u)
 #undef DEFINE_IAT_SHIM
 
 static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
+    if (SIMS_UNLIKELY(api_va < SIMS_API_BASE || (api_va & 3u) != 0u)) return 0;
+    uint32_t slot = (api_va - SIMS_API_BASE) >> 2;
+    if (slot >= g_shim_slot_count) return 0;
+    uint8_t tag = g_shim_kind_by_slot[slot];
+    if (tag == 0u) return 0;
     uint32_t sp = cpu->regs[4];
     if (SIMS_UNLIKELY(!shim_ptr_ok(cpu, sp, 4u))) return 0;
-    for (uint32_t i = 0u; i < g_shim_api_count; i++) {
-        if (g_shim_api_entries[i].api_va == api_va && api_va != 0u) {
-            uint32_t ret_val = 0u;
-            uint32_t arity = 0u;
-            int ok = 0;
-            switch (g_shim_api_entries[i].kind) {
-            case 0u:  arity = 3u; ok = shim_try_offset_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 1u:  arity = 3u; ok = shim_try_inflate_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 2u:  arity = 5u; ok = shim_try_set_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 3u:  arity = 1u; ok = shim_try_set_rect_empty(cpu, mem, sp + 4u, &ret_val); break;
-            case 4u:  arity = 2u; ok = shim_try_copy_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 5u:  arity = 3u; ok = shim_try_intersect_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 6u:  arity = 3u; ok = shim_try_union_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 7u:  arity = 1u; ok = shim_try_is_rect_empty(cpu, mem, sp + 4u, &ret_val); break;
-            case 8u:  arity = 3u; ok = shim_try_pt_in_rect(cpu, mem, sp + 4u, &ret_val); break;
-            case 9u:  arity = 1u; ok = shim_try_interlocked_inc(cpu, mem, sp + 4u, &ret_val); break;
-            case 10u: arity = 1u; ok = shim_try_interlocked_dec(cpu, mem, sp + 4u, &ret_val); break;
-            case 11u: arity = 2u; ok = shim_try_interlocked_xchg(cpu, mem, sp + 4u, &ret_val); break;
-            case 12u: arity = 2u; ok = shim_try_interlocked_xadd(cpu, mem, sp + 4u, &ret_val); break;
-            case 13u: arity = 3u; ok = shim_try_interlocked_cmpxchg(cpu, mem, sp + 4u, &ret_val); break;
-            case 14u: arity = 1u; ok = shim_try_enter_cs(cpu, mem, sp + 4u, &ret_val); break;
-            case 15u: arity = 1u; ok = shim_try_leave_cs(cpu, mem, sp + 4u, &ret_val); break;
-            default: break;
-            }
-            if (SIMS_LIKELY(ok)) {
-                cpu->regs[0] = ret_val;
-                cpu->regs[14] = shim_r32(mem, sp);
-                cpu->regs[4] = sp + (4u + arity * 4u);
-                return 1;
-            }
-            return 0;
-        }
+    uint32_t ret_val = 0u;
+    uint32_t arity = 0u;
+    int ok = 0;
+    switch ((uint32_t)(tag - 1u)) {
+    case 0u:  arity = 3u; ok = shim_try_offset_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 1u:  arity = 3u; ok = shim_try_inflate_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 2u:  arity = 5u; ok = shim_try_set_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 3u:  arity = 1u; ok = shim_try_set_rect_empty(cpu, mem, sp + 4u, &ret_val); break;
+    case 4u:  arity = 2u; ok = shim_try_copy_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 5u:  arity = 3u; ok = shim_try_intersect_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 6u:  arity = 3u; ok = shim_try_union_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 7u:  arity = 1u; ok = shim_try_is_rect_empty(cpu, mem, sp + 4u, &ret_val); break;
+    case 8u:  arity = 3u; ok = shim_try_pt_in_rect(cpu, mem, sp + 4u, &ret_val); break;
+    case 9u:  arity = 1u; ok = shim_try_interlocked_inc(cpu, mem, sp + 4u, &ret_val); break;
+    case 10u: arity = 1u; ok = shim_try_interlocked_dec(cpu, mem, sp + 4u, &ret_val); break;
+    case 11u: arity = 2u; ok = shim_try_interlocked_xchg(cpu, mem, sp + 4u, &ret_val); break;
+    case 12u: arity = 2u; ok = shim_try_interlocked_xadd(cpu, mem, sp + 4u, &ret_val); break;
+    case 13u: arity = 3u; ok = shim_try_interlocked_cmpxchg(cpu, mem, sp + 4u, &ret_val); break;
+    case 14u: arity = 1u; ok = shim_try_enter_cs(cpu, mem, sp + 4u, &ret_val); break;
+    case 15u: arity = 1u; ok = shim_try_leave_cs(cpu, mem, sp + 4u, &ret_val); break;
+    default: break;
+    }
+    if (SIMS_LIKELY(ok)) {
+        cpu->regs[0] = ret_val;
+        cpu->regs[14] = shim_r32(mem, sp);
+        cpu->regs[4] = sp + (4u + arity * 4u);
+        return 1;
     }
     return 0;
 }

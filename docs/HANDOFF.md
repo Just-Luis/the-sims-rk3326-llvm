@@ -55,9 +55,9 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (Optional `M7` Live-Lot `-O2` / Rendering Pass)
+## 4. Next Steps (Awaiting RG351MP `M6b` Live-Lot Benchmark)
 
-All planned milestones **`M0`–`M6` are `DONE`** and verified on real RG351MP hardware (`M6`: `51.5 FPS` Neighborhood `+52.8%`, `34.1–37.7 FPS` live Lot peak, `15.24 FPS` session avg `+48.2%`, Host API `-59.5%`, `MP3Decode ok=279 fb=0`, `0` crashes). Optional next steps if further live-Lot/panning FPS is desired:
+All planned milestones **`M0`–`M6`** plus **`M6b` (Global `-O2` + O(1) `manifest()` IAT Shims)** are complete and atomically staged (`dist/libsims_guest.so` & `E:\ports\thesims\libsims_guest.so`, SHA-256 `2bf3306373870193daac0f58ada806f4fba988f4ed8fc31fb99bc031c8fe8cbb`, `.text = 28.98 MiB`, `0` LSE, `GLIBC_2.29`, 5 exports, bit-exact `frame_0001.png` `e848c17f...`).
 
-1. **Global `-O2` (Drop `minsize optsize` on Live-Lot Functions):** Because `M6`'s PGO profile only ran headless Neighborhood, ~20k live-Lot functions still compiled with `minsize optsize`; per user override on `.text` size, building Pass 2 without `--pgo-hot-funcs` (`~28–30 MiB` `.text`) will immediately promote every live-Lot SPR2, isometric, and AI function to full `-O2` + ThinLTO for direct RG351MP A/B testing.
-2. **Remaining Host Hotspots (`sims.log`):** `D3DDevice_DrawIndexedPrimitive` (`9.81 s`, `4.81 ms/f`) and `Surface_Blt` (`5.26 s`, `2.58 ms/f`), plus lowercase `kernel32.dll!InterlockedExchange`/`Decrement` & `user32.dll!InflateRect` (`1.61 s` combined).
+1. **Test `M6b` on RG351MP** and inspect `E:\ports\thesims\sims.log` to measure live-Lot / panning FPS gains from global `-O2` + zero-FFI `InterlockedExchange`/`InterlockedDecrement`/`InflateRect` (and verify `.text = 28.98 MiB` causes no i-cache regression).
+2. **Optional Next:** `T7.5` (`E1`: True 2-Layer GPU World + HUD Separation) for artifact-free 60 FPS visual smooth panning on Mali-G31, or selective SPR2/iso span hooks if live-Lot panning still shows dips.

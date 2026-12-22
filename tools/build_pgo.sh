@@ -17,6 +17,7 @@ PGO_RUN_DIR="${PGO_RUN_DIR:-/tmp/sims-m4-pgo-run}"
 COLD_TRACE_SECS="${COLD_TRACE_SECS:-65}"
 WARM_TRACE_SECS="${WARM_TRACE_SECS:-20}"
 SKIP_PASS1="${SKIP_PASS1:-0}"
+GLOBAL_O2="${GLOBAL_O2:-1}"
 MAX_TEXT_BYTES=26214400 # 25.00 MiB
 
 if [[ ! -x "$SIMS_COMPILE" ]]; then
@@ -79,9 +80,13 @@ else
   echo "=== [M4 Pass 1/2] SKIP_PASS1=1 — reusing $PGO_DATA_DIR/sims.profdata ==="
 fi
 
-echo "=== [M4 Profile Analysis] Extracting executed (count > 0) guest functions ==="
-llvm-profdata-16 show --all-functions --counts "$PGO_DATA_DIR/sims.profdata" \
-  | python3 -c '
+HOT_ARGS=()
+if [[ "$GLOBAL_O2" == "1" ]]; then
+  echo "=== [M4 Profile Analysis] GLOBAL_O2=1 — compiling all 25,617 functions at -O2 + ThinLTO + PGO (no minsize optsize) ==="
+else
+  echo "=== [M4 Profile Analysis] Extracting executed (count > 0) guest functions ==="
+  llvm-profdata-16 show --all-functions --counts "$PGO_DATA_DIR/sims.profdata" \
+    | python3 -c '
 import re, sys
 cur = None
 hot = []
@@ -98,13 +103,15 @@ for line in sys.stdin:
 for fn in sorted(set(hot)):
     print(fn)
 ' > "$PGO_DATA_DIR/hot_funcs.txt"
-HOT_EXTRA_FILE="${HOT_EXTRA_FILE:-$WORK_DIR/tools/live_lot_hot_funcs.txt}"
-if [[ -f "$HOT_EXTRA_FILE" ]]; then
-  cat "$HOT_EXTRA_FILE" >> "$PGO_DATA_DIR/hot_funcs.txt"
-  echo "[M6] Merged live-Lot hot VAs from $HOT_EXTRA_FILE"
+  HOT_EXTRA_FILE="${HOT_EXTRA_FILE:-$WORK_DIR/tools/live_lot_hot_funcs.txt}"
+  if [[ -f "$HOT_EXTRA_FILE" ]]; then
+    cat "$HOT_EXTRA_FILE" >> "$PGO_DATA_DIR/hot_funcs.txt"
+    echo "[M6] Merged live-Lot hot VAs from $HOT_EXTRA_FILE"
+  fi
+  HOT_COUNT=$(wc -l < "$PGO_DATA_DIR/hot_funcs.txt")
+  echo "[M4] Extracted ${HOT_COUNT} hot guest entries -> $PGO_DATA_DIR/hot_funcs.txt"
+  HOT_ARGS=(--pgo-hot-funcs "$PGO_DATA_DIR/hot_funcs.txt")
 fi
-HOT_COUNT=$(wc -l < "$PGO_DATA_DIR/hot_funcs.txt")
-echo "[M4] Extracted ${HOT_COUNT} hot guest entries -> $PGO_DATA_DIR/hot_funcs.txt"
 
 echo "=== [M4 Pass 2/2] Emitting & Building ThinLTO + PGO libsims_guest.so ==="
 rm -rf "$PGO_USE_DIR"
@@ -116,7 +123,7 @@ mkdir -p "$PGO_USE_DIR"
   --shards 32 \
   --target cortex-a35 \
   --pgo-use "$PGO_DATA_DIR/sims.profdata" \
-  --pgo-hot-funcs "$PGO_DATA_DIR/hot_funcs.txt"
+  "${HOT_ARGS[@]}"
 
 ninja -C "$PGO_USE_DIR"
 

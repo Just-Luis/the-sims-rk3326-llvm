@@ -179,3 +179,14 @@ caller_regsfirst_8:
     - Live Lot peak steady-state: **`31.0 FPS -> 37.7 FPS`** (`37.7, 34.1, 36.1 FPS`, **`+21.6%`**)
     - Overall session average (incl. load screens & heavy panning): **`10.28 FPS (97.3 ms/f) -> 15.24 FPS (65.6 ms/f)`** (**`+48.2%` FPS**: Guest `67.4 -> 53.8 ms/f` `-20.2%`, Host API `29.1 -> 11.8 ms/f` **`-59.5%`**)
     - Remaining live-Lot dips (`4.2–16.0 FPS`): `Guest C + dispatch` is now `81.9%` (`53.8 ms/f`) because ~20k non-Neighborhood functions (including most live-Lot SPR2/isometric/AI code) still compiled with `minsize optsize` under Neighborhood-only PGO, plus `D3DDevice_DrawIndexedPrimitive` (`9.81 s`, `4.81 ms/f`) and `Surface_Blt` (`5.26 s`, `2.58 ms/f`).
+
+### M6b — Global `-O2` ThinLTO + PGO & O(1) `manifest()` Indirect IAT Shims (2026-12-22)
+- **Root Cause of `1.29M` Lowercase IAT Shim Misses (`1.61 s` in `M6` `sims.log`):**
+  - `sims-host`'s `linker.rs::prepare_imports` patches guest IAT slots and `GetProcAddress` with canonical lowercase `manifest()` `nativeBindings` slots (`API_BASE + (iat_idx + m_idx) * 4`). When MSVC loads hot IAT pointers (`InterlockedExchange`, `InterlockedDecrement`, `InflateRect`) into callee-saved registers (`mov esi, [iat]; call esi`), `rt_call_indirect` -> `rt_dispatch_import` receives the `manifest()` slot VA rather than the static import slot VA.
+  - **Fix:** Added `sims-runtime` dependency to `crates/compiler/Cargo.toml` so `emit_llvm_project` registers all matching `sims_runtime::kernel::manifest()` slots alongside static IAT slots, and upgraded `rt_try_indirect_shim` in `runtime_bridge.rs` from a linear scan to an O(1) `< 1 KB` byte lookup table (`g_shim_kind_by_slot[(api_va - SIMS_API_BASE) >> 2]`). Verified by extending `m6_inline_iat_shims_and_bucket1_hooks` (`0` host FFI hits on high-slot `InterlockedExchange`).
+- **Global `-O2` Pass 2 Rebuild (`GLOBAL_O2=1`, omitting `--pgo-hot-funcs`):**
+  - Reused cached `/srv/sims-cache/pgo-m6/sims.profdata` (`SKIP_PASS1=1 GLOBAL_O2=1`) so all `25,617` functions compile at `-O2 -flto=thin -fprofile-use` with zero `minsize optsize`.
+  - **Binary Gates (`/srv/sims-cache/llvm-m6b-o2/libsims_guest.so`, `35,250,480 B`, SHA-256 `2bf3306373870193daac0f58ada806f4fba988f4ed8fc31fb99bc031c8fe8cbb`):**
+    - **`.text = 28.98 MiB`** (`30,386,704 B`; permitted per user `.text` override to benchmark RG351MP live-Lot performance first), **`0` LSE**, **`GLIBC_2.29`**, strictly **`5`** exports, `hooks_available = 0x3fb`.
+  - **Headless Verification:** Bit-exact `frame_0001.png` (`e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79`), **`0`** lowercase `InterlockedExchange`/`InterlockedDecrement`/`InflateRect` calls in Top 25 Win32 APIs, `0` crashes, `0` traps.
+  - **Staged:** Atomically staged (`os.fsync` + read-back SHA-256 `2bf33063...`) to `dist/libsims_guest.so` and `E:\ports\thesims\libsims_guest.so` (ready for RG351MP A/B live-Lot test).

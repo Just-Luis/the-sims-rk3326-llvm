@@ -171,6 +171,20 @@ pub fn emit_llvm_project(
         }
     }
 
+    // Also register canonical `manifest()` nativeBindings slots (`API_BASE + (iat_idx + m_idx) * 4`).
+    // `sims-host::linker::prepare_imports` patches guest IAT slots and `GetProcAddress` with these
+    // lowercase `nativeBindings` addresses, so indirect `call reg` dispatches (e.g. MSVC caching
+    // `InterlockedExchange`, `InterlockedDecrement`, `InflateRect` in `esi`/`edi`) arrive at
+    // `rt_dispatch_import` with the manifest slot VA rather than the static IAT slot VA.
+    for (m_idx, api) in sims_runtime::kernel::manifest().iter().enumerate() {
+        if let Some(shim) = abi::match_inline_api(api.dll, api.name) {
+            if let Some(pos) = abi::InlineApi::ALL.iter().position(|&a| a == shim) {
+                let api_va = abi::API_BASE + (iat_idx + m_idx as u32) * 4;
+                shim_api_entries.push((api_va, pos as u8));
+            }
+        }
+    }
+
     // Detect FNV-1a-verified Bucket #1 hooks across discovered main-exe functions
     let mut hook_plans: HashMap<u32, hooks::HookPlan> = HashMap::new();
     let mut hooks_available: u32 = if iat_shims.is_empty() {

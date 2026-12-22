@@ -1000,7 +1000,10 @@ fn m6_inline_iat_shims_and_bucket1_hooks() {
     iat_by_va.insert(0x0040_5000, abi::API_BASE);
     let mut iat_shims = HashMap::new();
     iat_shims.insert(0x0040_5000, abi::InlineApi::InterlockedIncrement);
-    let shim_api_entries = [(abi::API_BASE, 9u8)]; // InterlockedIncrement
+    let shim_api_entries = [
+        (abi::API_BASE, 9u8),            // InterlockedIncrement (static slot)
+        (abi::API_BASE + 500 * 4, 11u8), // InterlockedExchange (manifest nativeBindings slot)
+    ];
 
     let mut hook_plans = HashMap::new();
     hook_plans.insert(
@@ -1128,6 +1131,23 @@ int main(int argc, char **argv) {{
     if (cpu.regs[0] != 99u || cpu.abort_flag != 0u) {{
         fprintf(stderr, "CTZ_OFF FAIL eax=%u ab=%u\n", cpu.regs[0], cpu.abort_flag);
         return 7;
+    }}
+
+    /* 5. Indirect manifest() nativeBindings slot (O(1) table): InterlockedExchange([0x20000], 99) -> prev=42, mem=99, 0 host FFI calls */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.hook_mask = 0xFFFFFFFFu;
+    cpu.regs[4] = 0x00E00000u;
+    uint32_t xchg_ptr = 0x00020000u, xchg_new = 99u;
+    memcpy(mem + 0x00E00000u, &ret0, 4);
+    memcpy(mem + 0x00E00004u, &xchg_ptr, 4);
+    memcpy(mem + 0x00E00008u, &xchg_new, 4);
+    run_at(&cpu, mem, 0x00800000u + 500u * 4u);
+    uint32_t after_xchg = 0;
+    memcpy(&after_xchg, mem + 0x00020000u, 4);
+    if (cpu.regs[0] != 42u || after_xchg != 99u || g_import_hits != 1u || cpu.regs[4] != 0x00E0000Cu || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "MANIFEST_SHIM FAIL eax=%u mem=%u hits=%u esp=0x%x ab=%u\n", cpu.regs[0], after_xchg, g_import_hits, cpu.regs[4], cpu.abort_flag);
+        return 8;
     }}
 
     free(mem);
