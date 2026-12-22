@@ -16,8 +16,11 @@ PGO_RUN_DIR="${PGO_RUN_DIR:-/tmp/sims-m4-pgo-run}"
 
 COLD_TRACE_SECS="${COLD_TRACE_SECS:-65}"
 WARM_TRACE_SECS="${WARM_TRACE_SECS:-20}"
+LOT_TRACE_SECS="${LOT_TRACE_SECS:-48}"
+LOT_SCRIPT="${LOT_SCRIPT:-$WORK_DIR/tools/pgo_live_lot.script}"
 SKIP_PASS1="${SKIP_PASS1:-0}"
 GLOBAL_O2="${GLOBAL_O2:-1}"
+OPT_LEVEL="${OPT_LEVEL:-O3}"
 MAX_TEXT_BYTES=26214400 # 25.00 MiB
 
 if [[ ! -x "$SIMS_COMPILE" ]]; then
@@ -58,17 +61,22 @@ if [[ "$SKIP_PASS1" != "1" ]]; then
       --snap-refresh auto \
       --profile-boot
 
-  echo "=== [M4 Profile Trace 2/2] Warm-Boot Steady-State Neighborhood (${WARM_TRACE_SECS}s) ==="
+  echo "=== [M4 Profile Trace 2/2] Warm-Boot Live-Lot Gameplay + Panning (${LOT_TRACE_SECS}s) ==="
+  LOT_ARGS=()
+  if [[ -f "$LOT_SCRIPT" ]]; then
+    LOT_ARGS=(--headless-script "$LOT_SCRIPT")
+  fi
   LLVM_PROFILE_FILE="$PGO_DATA_DIR/sims_warm_%p_%m.profraw" \
     "$SIMS_HOST" \
       --guest "$PGO_GEN_DIR/libsims_guest.so" \
       --game-dir "$GAME_DIR" \
       --save-dir "$PGO_RUN_DIR/saves" \
       --headless-out "$PGO_RUN_DIR/frames_warm" \
-      --headless-seconds "$WARM_TRACE_SECS" \
+      --headless-seconds "$LOT_TRACE_SECS" \
       --headless-frames 0 \
       --snapshot "$PGO_RUN_DIR/saves/warmboot.snap" \
       --snap-refresh off \
+      "${LOT_ARGS[@]}" \
       --profile-boot
 
   echo "=== [M4 Profile Merge] Merging .profraw -> sims.profdata ==="
@@ -82,7 +90,7 @@ fi
 
 HOT_ARGS=()
 if [[ "$GLOBAL_O2" == "1" ]]; then
-  echo "=== [M4 Profile Analysis] GLOBAL_O2=1 — compiling all 25,617 functions at -O2 + ThinLTO + PGO (no minsize optsize) ==="
+  echo "=== [M4 Profile Analysis] GLOBAL_O2=1 — compiling all 25,617 functions at -${OPT_LEVEL} + ThinLTO + PGO (no minsize optsize) ==="
 else
   echo "=== [M4 Profile Analysis] Extracting executed (count > 0) guest functions ==="
   llvm-profdata-16 show --all-functions --counts "$PGO_DATA_DIR/sims.profdata" \
@@ -122,6 +130,7 @@ mkdir -p "$PGO_USE_DIR"
   --out-dir "$PGO_USE_DIR" \
   --shards 32 \
   --target cortex-a35 \
+  --opt-level "$OPT_LEVEL" \
   --pgo-use "$PGO_DATA_DIR/sims.profdata" \
   "${HOT_ARGS[@]}"
 

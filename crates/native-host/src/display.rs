@@ -2,9 +2,10 @@
 //! fullscreen/windowed renderer (`800x600` RGB565/RGBA8 -> `640x480`) with `.cur` cursor overlay.
 
 use crate::cursor::CursorSprite;
+use crate::input::{InputEvent, InputQueue};
 use crate::sdl2_ffi::*;
 use crate::smooth_pan::{FrameCameraMeta, GpuPanParams, HudLayout};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use sims_runtime::PackedFrame;
 use std::ffi::{c_char, c_void, CString};
 use std::fs::{self, File};
@@ -238,11 +239,145 @@ pub fn save_frame_png(frame: &HostFrame, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Single timestamped input event for automated headless PGO / regression scripts.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptAction {
+    pub at_ms: u64,
+    pub event: InputEvent,
+}
+
+/// Parse a line-based headless input script (`#` comments, timestamps in ms after first frame):
+/// - `<ms> move <x> <y>`
+/// - `<ms> click <x> <y>`
+/// - `<ms> rdrag <x0> <y0> <x1> <y1> <dur_ms>`
+/// - `<ms> key <vk_hex> <down|up|tap>`
+/// - `<ms> keyhold <vk_hex> <dur_ms>`
+pub fn load_headless_script(path: &Path) -> Result<Vec<ScriptAction>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("read headless script {}", path.display()))?;
+    let mut actions = Vec::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            bail!("{}:{}: invalid script line: {line}", path.display(), lineno + 1);
+        }
+        let at_ms: u64 = parts[0]
+            .parse()
+            .with_context(|| format!("{}:{}: bad timestamp", path.display(), lineno + 1))?;
+        match parts[1] {
+            "move" if parts.len() == 4 => {
+                let x: i32 = parts[2].parse()?;
+                let y: i32 = parts[3].parse()?;
+                actions.push(ScriptAction {
+                    at_ms,
+                    event: InputEvent::Mouse { x, y, buttons: 0 },
+                });
+            }
+            "click" if parts.len() == 4 => {
+                let x: i32 = parts[2].parse()?;
+                let y: i32 = parts[3].parse()?;
+                actions.push(ScriptAction {
+                    at_ms,
+                    event: InputEvent::Mouse { x, y, buttons: 0 },
+                });
+                actions.push(ScriptAction {
+                    at_ms: at_ms + 40,
+                    event: InputEvent::Mouse { x, y, buttons: 1 },
+                });
+                actions.push(ScriptAction {
+                    at_ms: at_ms + 140,
+                    event: InputEvent::Mouse { x, y, buttons: 0 },
+                });
+            }
+            "rdrag" if parts.len() == 7 => {
+                let x0: i32 = parts[2].parse()?;
+                let y0: i32 = parts[3].parse()?;
+                let x1: i32 = parts[4].parse()?;
+                let y1: i32 = parts[5].parse()?;
+                let dur: u64 = parts[6].parse()?;
+                let steps = (dur / 25).max(1);
+                actions.push(ScriptAction {
+                    at_ms,
+                    event: InputEvent::Mouse { x: x0, y: y0, buttons: 0 },
+                });
+                for step in 0..=steps {
+                    let t = step as f64 / steps as f64;
+                    let x = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
+                    let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+                    actions.push(ScriptAction {
+                        at_ms: at_ms + 25 + (dur * step) / steps,
+                        event: InputEvent::Mouse { x, y, buttons: 2 },
+                    });
+                }
+                actions.push(ScriptAction {
+                    at_ms: at_ms + dur + 50,
+                    event: InputEvent::Mouse { x: x1, y: y1, buttons: 0 },
+                });
+            }
+            "key" if parts.len() == 4 => {
+                let vk_str = parts[2].trim_start_matches("0x").trim_start_matches("0X");
+                let vk = u32::from_str_radix(vk_str, 16)?;
+                match parts[3] {
+                    "down" => actions.push(ScriptAction {
+                        at_ms,
+                        event: InputEvent::Key { vk, down: true, repeat: false },
+                    }),
+                    "up" => actions.push(ScriptAction {
+                        at_ms,
+                        event: InputEvent::Key { vk, down: false, repeat: false },
+                    }),
+                    "tap" => {
+                        actions.push(ScriptAction {
+                            at_ms,
+                            event: InputEvent::Key { vk, down: true, repeat: false },
+                        });
+                        actions.push(ScriptAction {
+                            at_ms: at_ms + 80,
+                            event: InputEvent::Key { vk, down: false, repeat: false },
+                        });
+                    }
+                    other => bail!("{}:{}: unknown key op {other}", path.display(), lineno + 1),
+                }
+            }
+            "keyhold" if parts.len() == 4 => {
+                let vk_str = parts[2].trim_start_matches("0x").trim_start_matches("0X");
+                let vk = u32::from_str_radix(vk_str, 16)?;
+                let dur: u64 = parts[3].parse()?;
+                actions.push(ScriptAction {
+                    at_ms,
+                    event: InputEvent::Key { vk, down: true, repeat: false },
+                });
+                let mut t = 50u64;
+                while t < dur {
+                    actions.push(ScriptAction {
+                        at_ms: at_ms + t,
+                        event: InputEvent::Key { vk, down: true, repeat: true },
+                    });
+                    t += 50;
+                }
+                actions.push(ScriptAction {
+                    at_ms: at_ms + dur,
+                    event: InputEvent::Key { vk, down: false, repeat: false },
+                });
+            }
+            other => bail!("{}:{}: unknown script command {other}", path.display(), lineno + 1),
+        }
+    }
+    actions.sort_by_key(|a| a.at_ms);
+    Ok(actions)
+}
+
 pub fn run_headless_loop(
     mailbox: &FrameMailbox,
     out_dir: &Path,
     max_seconds: u64,
     max_frames: u64,
+    input_queue: Option<&InputQueue>,
+    script: &[ScriptAction],
     request_stop: &dyn Fn(),
 ) -> Result<u64> {
     fs::create_dir_all(out_dir)?;
@@ -250,6 +385,9 @@ pub fn run_headless_loop(
     let deadline = start + Duration::from_secs(max_seconds);
     let mut saved = 0u64;
     let mut last_hash = 0u64;
+    let mut first_frame_at: Option<Instant> = None;
+    let mut script_idx = 0usize;
+    let poll_ms = if script.is_empty() { 200 } else { 25 };
 
     loop {
         let now = Instant::now();
@@ -257,9 +395,19 @@ pub fn run_headless_loop(
             request_stop();
             break;
         }
-        let rem = (deadline - now).min(Duration::from_millis(200));
+        if let (Some(q), Some(t0)) = (input_queue, first_frame_at) {
+            let elapsed_ms = now.saturating_duration_since(t0).as_millis() as u64;
+            while script_idx < script.len() && script[script_idx].at_ms <= elapsed_ms {
+                q.push(script[script_idx].event);
+                script_idx += 1;
+            }
+        }
+        let rem = (deadline - now).min(Duration::from_millis(poll_ms));
         let (frame_opt, finished) = mailbox.wait_frame(rem);
         if let Some(frame) = frame_opt {
+            if first_frame_at.is_none() {
+                first_frame_at = Some(Instant::now());
+            }
             let (hash, ratio) = frame.fingerprint();
             if saved == 0 || hash != last_hash {
                 let path = out_dir.join(format!("frame_{:04}.png", frame.seq));

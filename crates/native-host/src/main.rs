@@ -21,7 +21,8 @@ mod snapshot;
 use crate::audio::{AudioRingBuffer, SdlAudioOutput};
 use crate::cursor::CursorState;
 use crate::display::{
-    run_headless_loop, CursorOverlay, FilterMode, FrameMailbox, HostFrame, SdlGlesDisplay,
+    load_headless_script, run_headless_loop, CursorOverlay, FilterMode, FrameMailbox, HostFrame,
+    SdlGlesDisplay,
 };
 use crate::files::{mount_game_dir, SaveStorage};
 use crate::guest_abi::{GuestLibrary, SIMS_HOOK_ALL};
@@ -81,6 +82,10 @@ struct Args {
     /// Stop headless capture after this many captured frames (0 = timeout only).
     #[arg(long, default_value_t = 0)]
     headless_frames: u64,
+
+    /// Optional timestamped input script for automated headless PGO / live-Lot traces.
+    #[arg(long)]
+    headless_script: Option<PathBuf>,
 
     /// Print boot/runtime profiling summary on exit.
     #[arg(long, default_value_t = false)]
@@ -348,12 +353,25 @@ fn main() -> Result<()> {
         .context("spawn sims-guest-main thread")?;
 
     if let Some(out_dir) = &args.headless_out {
+        let script = if let Some(sp) = &args.headless_script {
+            let actions = load_headless_script(sp)?;
+            println!(
+                "[headless] loaded {} input action(s) from {}",
+                actions.len(),
+                sp.display()
+            );
+            actions
+        } else {
+            Vec::new()
+        };
         let host_stop = Arc::clone(&host);
         let frames = run_headless_loop(
             &mailbox,
             out_dir,
             args.headless_seconds,
             args.headless_frames,
+            Some(&input_queue),
+            &script,
             &move || host_stop.request_abort("headless capture finished"),
         )?;
         println!(

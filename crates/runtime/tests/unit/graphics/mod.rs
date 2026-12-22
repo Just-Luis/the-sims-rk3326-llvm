@@ -746,6 +746,7 @@ fn packed_other_formats_use_the_existing_rgba_conversion() {
                     flags: 4,
                     count: 256,
                     entries: std::array::from_fn(|i| [i as u8, 255 - i as u8, 71, 0]),
+                    rgb565_lut: None,
                 },
             );
         }

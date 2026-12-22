@@ -147,10 +147,12 @@ impl Graphics {
         } else {
             None
         };
-        let palette = source_ref
+        let palette_info = source_ref
             .filter(|s| s.format.bits == 8)
             .and_then(|s| self.palettes.get(&s.palette))
-            .map(|p| p.entries);
+            .map(|p| (p.entries, p.rgb565_lut_or_build()));
+        let palette = palette_info.as_ref().map(|(entries, _)| *entries);
+        let palette_lut = palette_info.as_ref().map(|(_, lut)| lut);
         let dr = dr.clipped(dest);
         let sr = if fill {
             dr
@@ -232,6 +234,7 @@ impl Graphics {
                             (width, height),
                             (source_key, destination_key),
                             palette.as_ref(),
+                            palette_lut,
                         );
                         return Ok(0);
                     }
@@ -248,6 +251,7 @@ impl Graphics {
                             (width, height),
                             (source_key, destination_key),
                             palette.as_ref(),
+                            palette_lut,
                         );
                         return Ok(0);
                     }
@@ -267,6 +271,7 @@ impl Graphics {
                             (width, height),
                             (source_key, destination_key),
                             palette.as_ref(),
+                            palette_lut,
                         );
                         return Ok(0);
                     }
@@ -286,16 +291,33 @@ impl Graphics {
         if dest_primary {
             self.frame = None;
         }
-        let source = self.surfaces.get(&source_id).cloned();
+        // Extract lightweight source metadata + Rc handle instead of cloning the full `Surface` struct.
+        let src_snap = if !fill {
+            self.surfaces.get(&source_id).map(|s| {
+                (
+                    Rc::clone(&s.pixels),
+                    SliceMeta {
+                        pitch: s.pitch,
+                        bytes: s.format.bytes() as usize,
+                        format: s.format,
+                    },
+                    s.width,
+                    s.height,
+                )
+            })
+        } else {
+            None
+        };
         let dest = self.surfaces.get_mut(&a[0]).unwrap();
-        copy_pixels(
+        copy_pixels_fast(
             dest,
-            source.as_ref(),
+            src_snap.as_ref(),
             (dr, sr),
             (width, height),
             fill.then_some(color),
             (source_key, destination_key),
             palette.as_ref(),
+            palette_lut,
         );
         Ok(0)
     }
@@ -324,14 +346,41 @@ impl Graphics {
         Ok(0)
     }
 }
+#[cfg(test)]
 fn copy_pixels(
     dest: &mut Surface,
     source: Option<&Surface>,
+    rects: (Rect, Rect),
+    size: (u32, u32),
+    fill: Option<u32>,
+    keys: (Option<u32>, Option<u32>),
+    palette: Option<&[[u8; 4]; 256]>,
+) {
+    let snap = source.map(|s| {
+        (
+            Rc::clone(&s.pixels),
+            SliceMeta {
+                pitch: s.pitch,
+                bytes: s.format.bytes() as usize,
+                format: s.format,
+            },
+            s.width,
+            s.height,
+        )
+    });
+    copy_pixels_fast(dest, snap.as_ref(), rects, size, fill, keys, palette, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_pixels_fast(
+    dest: &mut Surface,
+    source: Option<&(Rc<Vec<u8>>, SliceMeta, u32, u32)>,
     (dr, sr): (Rect, Rect),
     (width, height): (u32, u32),
     fill: Option<u32>,
     (source_key, destination_key): (Option<u32>, Option<u32>),
     palette: Option<&[[u8; 4]; 256]>,
+    palette_lut: Option<&[u16; 256]>,
 ) {
     // An exact packed-surface copy can retain the source snapshot. Both surfaces
     // detach on later writes, while replace_pixels invalidates the guest copy.
@@ -343,17 +392,18 @@ fn copy_pixels(
         && destination_key.is_none()
         && Rc::strong_count(&dest.pixels) > 1
     {
-        if let Some(source) = source.filter(|source| {
-            source.format == dest.format
+        if let Some((src_pixels, src_meta, src_w, src_h)) = source.filter(|(src_pixels, src_meta, src_w, src_h)| {
+            src_meta.format == dest.format
                 && (dest.width, dest.height) == (width, height)
-                && (source.width, source.height) == (width, height)
+                && (*src_w, *src_h) == (width, height)
                 && (dr.left, dr.top, sr.left, sr.top) == (0, 0, 0, 0)
                 && u64::from(dest.pitch) == u64::from(width) * u64::from(dest.format.bytes())
-                && source.pitch == dest.pitch
-                && source.pixels.len() as u64 == u64::from(source.pitch) * u64::from(height)
-                && dest.pixels.len() == source.pixels.len()
+                && src_meta.pitch == dest.pitch
+                && src_pixels.len() as u64 == u64::from(src_meta.pitch) * u64::from(height)
+                && dest.pixels.len() == src_pixels.len()
         }) {
-            dest.replace_pixels(source.pixels.clone());
+            let _ = (src_meta, src_w, src_h);
+            dest.replace_pixels(Rc::clone(src_pixels));
             return;
         }
     }
@@ -367,21 +417,17 @@ fn copy_pixels(
         fill_slices(pixels, dest_meta, dr, (width, height), color);
         return;
     }
-    let source = source.unwrap();
-    let src_meta = SliceMeta {
-        pitch: source.pitch,
-        bytes: source.format.bytes() as usize,
-        format: source.format,
-    };
+    let (src_pixels, src_meta, _, _) = source.unwrap();
     blit_slices(
         pixels,
         dest_meta,
-        &source.pixels,
-        src_meta,
+        src_pixels,
+        *src_meta,
         (dr, sr),
         (width, height),
         (source_key, destination_key),
         palette,
+        palette_lut,
     );
 }
 
@@ -418,6 +464,40 @@ fn self_blit_slice(
     }
 }
 
+#[inline]
+fn fill_u16_span(dst: &mut [u8], color16: u16) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vdupq_n_u16, vreinterpretq_u8_u16, vst1q_u8};
+        let len = dst.len();
+        let mut off = 0usize;
+        unsafe {
+            let v = vreinterpretq_u8_u16(vdupq_n_u16(color16));
+            let ptr = dst.as_mut_ptr();
+            while off + 32 <= len {
+                vst1q_u8(ptr.add(off), v);
+                vst1q_u8(ptr.add(off + 16), v);
+                off += 32;
+            }
+            if off + 16 <= len {
+                vst1q_u8(ptr.add(off), v);
+                off += 16;
+            }
+            let b = color16.to_le_bytes();
+            while off + 2 <= len {
+                *ptr.add(off) = b[0];
+                *ptr.add(off + 1) = b[1];
+                off += 2;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let b = color16.to_le_bytes();
+        dst.as_chunks_mut::<2>().0.fill(b);
+    }
+}
+
 fn fill_slices(
     pixels: &mut [u8],
     dest: SliceMeta,
@@ -429,20 +509,33 @@ fn fill_slices(
     let pitch = dest.pitch as usize;
     let start = dr.top as usize * pitch + dr.left as usize * bytes;
     let len = width as usize * bytes;
+    if bytes == 2 && dr.left == 0 && len == pitch {
+        let total = height as usize * pitch;
+        fill_u16_span(&mut pixels[start..start + total], color as u16);
+        return;
+    }
     let first = &mut pixels[start..start + len];
-    let color = color.to_le_bytes();
+    let color_bytes = color.to_le_bytes();
     match bytes {
-        1 => first.fill(color[0]),
-        2 => first.as_chunks_mut::<2>().0.fill([color[0], color[1]]),
+        1 => first.fill(color_bytes[0]),
+        2 => fill_u16_span(first, color as u16),
         3 => first
             .as_chunks_mut::<3>()
             .0
-            .fill([color[0], color[1], color[2]]),
-        4 => first.as_chunks_mut::<4>().0.fill(color),
+            .fill([color_bytes[0], color_bytes[1], color_bytes[2]]),
+        4 => first.as_chunks_mut::<4>().0.fill(color_bytes),
         _ => unreachable!("surface format must contain one to four bytes"),
     }
-    for y in 1..height as usize {
-        pixels.copy_within(start..start + len, start + y * pitch);
+    if height > 1 {
+        let last_end = start + (height as usize - 1) * pitch + len;
+        assert!(last_end <= pixels.len());
+        let base_ptr = pixels.as_mut_ptr();
+        unsafe {
+            let src_ptr = base_ptr.add(start);
+            for y in 1..height as usize {
+                core::ptr::copy_nonoverlapping(src_ptr, src_ptr.add(y * pitch), len);
+            }
+        }
     }
 }
 
@@ -456,22 +549,40 @@ fn blit_slices(
     (width, height): (u32, u32),
     (source_key, destination_key): (Option<u32>, Option<u32>),
     palette: Option<&[[u8; 4]; 256]>,
+    palette_lut: Option<&[u16; 256]>,
 ) {
     let bytes = dest.bytes;
     let pitch = dest.pitch;
     if source.bytes == bytes && (bytes == 2 || source_key.is_none() && destination_key.is_none()) {
         let len = width as usize * bytes;
-        if source_key.is_none()
-            && destination_key.is_none()
-            && dr.left == 0
-            && sr.left == 0
-            && len == pitch as usize
-            && source.pitch == pitch
-        {
-            let total = height as usize * len;
-            let dst0 = dr.top as usize * len;
-            let src0 = sr.top as usize * len;
-            pixels[dst0..dst0 + total].copy_from_slice(&src_pixels[src0..src0 + total]);
+        if source_key.is_none() && destination_key.is_none() {
+            if dr.left == 0
+                && sr.left == 0
+                && len == pitch as usize
+                && source.pitch == pitch
+            {
+                let total = height as usize * len;
+                let dst0 = dr.top as usize * len;
+                let src0 = sr.top as usize * len;
+                pixels[dst0..dst0 + total].copy_from_slice(&src_pixels[src0..src0 + total]);
+                return;
+            }
+            let dst_pitch = pitch as usize;
+            let src_pitch = source.pitch as usize;
+            let dst0 = dr.top as usize * dst_pitch + dr.left as usize * bytes;
+            let src0 = sr.top as usize * src_pitch + sr.left as usize * bytes;
+            let h = height as usize;
+            assert!(dst0 + (h - 1) * dst_pitch + len <= pixels.len());
+            assert!(src0 + (h - 1) * src_pitch + len <= src_pixels.len());
+            unsafe {
+                let mut dst_ptr = pixels.as_mut_ptr().add(dst0);
+                let mut src_ptr = src_pixels.as_ptr().add(src0);
+                for _ in 0..h {
+                    core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
+                    dst_ptr = dst_ptr.add(dst_pitch);
+                    src_ptr = src_ptr.add(src_pitch);
+                }
+            }
             return;
         }
         for y in 0..height {
@@ -480,9 +591,7 @@ fn blit_slices(
                 (sr.top as usize + y as usize) * source.pitch as usize + sr.left as usize * bytes;
             let destination = &mut pixels[dst..dst + len];
             let source_row = &src_pixels[src..src + len];
-            if source_key.is_none() && destination_key.is_none() {
-                destination.copy_from_slice(source_row);
-            } else if let (Some(skey), None) = (source_key, destination_key) {
+            if let (Some(skey), None) = (source_key, destination_key) {
                 blit_16_src_key(destination, source_row, skey);
             } else {
                 for (dst, src) in destination
@@ -506,7 +615,15 @@ fn blit_slices(
         return;
     }
     if source.bytes == 1 && bytes == 2 && destination_key.is_none() {
-        let lut = build_8_to_16_lut(palette);
+        let fallback_lut;
+        let lut: &[u16; 256] = if let Some(cached) = palette_lut {
+            cached
+        } else if let Some(pal) = palette {
+            fallback_lut = entries_to_rgb565_lut(pal);
+            &fallback_lut
+        } else {
+            &GRAYSCALE_8_TO_16_LUT
+        };
         let skey = source_key.and_then(|k| u8::try_from(k).ok());
         let src_w = width as usize;
         let dst_len = src_w * 2;
@@ -516,7 +633,7 @@ fn blit_slices(
             blit_8to16_lut(
                 &mut pixels[dst..dst + dst_len],
                 &src_pixels[src..src + src_w],
-                &lut,
+                lut,
                 skey,
             );
         }
@@ -631,24 +748,27 @@ fn blit_8to16_lut(destination: &mut [u8], source: &[u8], lut: &[u16; 256], skey:
             i += 1;
         }
     } else {
-        while i + 8 <= pixels {
-            let lo = u64::from(lut[source[i] as usize])
-                | (u64::from(lut[source[i + 1] as usize]) << 16)
-                | (u64::from(lut[source[i + 2] as usize]) << 32)
-                | (u64::from(lut[source[i + 3] as usize]) << 48);
-            let hi = u64::from(lut[source[i + 4] as usize])
-                | (u64::from(lut[source[i + 5] as usize]) << 16)
-                | (u64::from(lut[source[i + 6] as usize]) << 32)
-                | (u64::from(lut[source[i + 7] as usize]) << 48);
-            destination[i * 2..i * 2 + 8].copy_from_slice(&lo.to_le_bytes());
-            destination[i * 2 + 8..i * 2 + 16].copy_from_slice(&hi.to_le_bytes());
-            i += 8;
-        }
-        while i < pixels {
-            let b = lut[source[i] as usize].to_le_bytes();
-            destination[i * 2] = b[0];
-            destination[i * 2 + 1] = b[1];
-            i += 1;
+        let src_ptr = source.as_ptr();
+        let dst_ptr = destination.as_mut_ptr();
+        unsafe {
+            while i + 8 <= pixels {
+                let lo = u64::from(*lut.get_unchecked(*src_ptr.add(i) as usize))
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 1) as usize)) << 16)
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 2) as usize)) << 32)
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 3) as usize)) << 48);
+                let hi = u64::from(*lut.get_unchecked(*src_ptr.add(i + 4) as usize))
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 5) as usize)) << 16)
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 6) as usize)) << 32)
+                    | (u64::from(*lut.get_unchecked(*src_ptr.add(i + 7) as usize)) << 48);
+                core::ptr::write_unaligned(dst_ptr.add(i * 2).cast::<u64>(), lo.to_le());
+                core::ptr::write_unaligned(dst_ptr.add(i * 2 + 8).cast::<u64>(), hi.to_le());
+                i += 8;
+            }
+            while i < pixels {
+                let v = *lut.get_unchecked(*src_ptr.add(i) as usize);
+                core::ptr::write_unaligned(dst_ptr.add(i * 2).cast::<u16>(), v.to_le());
+                i += 1;
+            }
         }
     }
 }
@@ -666,8 +786,8 @@ fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::{
-            vandq_u16, vbslq_u16, vceqq_u16, vdupq_n_u16, vld1q_u8, vmaxvq_u16, vminvq_u16,
-            vorrq_u16, vreinterpretq_u16_u8, vreinterpretq_u8_u16, vst1q_u8,
+            vandq_u16, vbslq_u16, vceqq_u16, vdupq_n_u16, vld1q_u8, vminvq_u16,
+            vreinterpretq_u16_u8, vreinterpretq_u8_u16, vst1q_u8,
         };
         unsafe {
             let key_v = vdupq_n_u16(key16);
@@ -679,13 +799,9 @@ fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
                 let s1 = vreinterpretq_u16_u8(vld1q_u8(src_ptr.add(off + 16)));
                 let eq0 = vceqq_u16(s0, key_v);
                 let eq1 = vceqq_u16(s1, key_v);
+                // Keep all-transparent fast-skip (avoids dirtying dst cache lines),
+                // but blend opaque/mixed chunks branchlessly to avoid vmaxvq + branch mispredicts on Cortex-A35.
                 if vminvq_u16(vandq_u16(eq0, eq1)) == 0xffff {
-                    i += 16;
-                    continue;
-                }
-                if vmaxvq_u16(vorrq_u16(eq0, eq1)) == 0 {
-                    vst1q_u8(dst_ptr.add(off), vreinterpretq_u8_u16(s0));
-                    vst1q_u8(dst_ptr.add(off + 16), vreinterpretq_u8_u16(s1));
                     i += 16;
                     continue;
                 }
@@ -703,11 +819,6 @@ fn blit_16_src_key(destination: &mut [u8], source: &[u8], skey: u32) {
                 let s = vreinterpretq_u16_u8(vld1q_u8(src_ptr.add(off)));
                 let eq = vceqq_u16(s, key_v);
                 if vminvq_u16(eq) == 0xffff {
-                    i += 8;
-                    continue;
-                }
-                if vmaxvq_u16(eq) == 0 {
-                    vst1q_u8(dst_ptr.add(off), vreinterpretq_u8_u16(s));
                     i += 8;
                     continue;
                 }
@@ -784,7 +895,7 @@ mod neon_blit_tests {
             right: 16,
             bottom: 4,
         };
-        blit_slices(&mut dst, dst_meta, &src, src16_meta, (full, full), (16, 4), (None, None), None);
+        blit_slices(&mut dst, dst_meta, &src, src16_meta, (full, full), (16, 4), (None, None), None, None);
         assert_eq!(dst, src);
 
         let mut self_buf = src.clone();
@@ -818,6 +929,7 @@ mod neon_blit_tests {
             (16, 2),
             (None, None),
             Some(&palette),
+            None,
         );
         for (i, &idx) in src8.iter().enumerate() {
             let want = super::convert(u32::from(idx), 1, 2, Some(&palette)) as u16;
@@ -835,6 +947,7 @@ mod neon_blit_tests {
             (sub, sub),
             (16, 2),
             (Some(skey), None),
+            None,
             None,
         );
         for (i, &idx) in src8.iter().enumerate() {
@@ -882,12 +995,10 @@ mod neon_blit_tests {
 #[cfg(test)]
 #[path = "../../tests/unit/graphics/raster/sharing.rs"]
 mod sharing_tests;
+#[cfg(test)]
 #[inline]
 fn build_8_to_16_lut(palette: Option<&[[u8; 4]; 256]>) -> [u16; 256] {
-    std::array::from_fn(|i| {
-        let [r, g, b, _] = palette.map_or([i as u8, i as u8, i as u8, 0], |p| p[i]);
-        ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
-    })
+    palette.map_or(GRAYSCALE_8_TO_16_LUT, entries_to_rgb565_lut)
 }
 fn convert(value: u32, source: u32, dest: u32, palette: Option<&[[u8; 4]; 256]>) -> u32 {
     match (source, dest) {

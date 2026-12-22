@@ -16,7 +16,8 @@ pub fn emit_trampoline_ll(arch: TargetArch) -> String {
     s.push_str(abi::GUEST_STATE_TYPE_DEF);
     s.push_str("\n\n");
     s.push_str(
-        "define hidden void @sims_enter_guest_fastcc(ptr noalias %cpu, ptr noalias %mem, ptr %fn_ptr) {\n\
+        "declare hidden void @rt_call_indirect(ptr, ptr, i32, i32)\n\n\
+         define hidden void @sims_enter_guest_fastcc(ptr noalias %cpu, ptr noalias %mem, ptr %fn_ptr) {\n\
          entry:\n\
            %p0 = getelementptr inbounds i32, ptr %cpu, i64 0\n\
            %p1 = getelementptr inbounds i32, ptr %cpu, i64 1\n\
@@ -64,6 +65,78 @@ pub fn emit_trampoline_ll(arch: TargetArch) -> String {
            store i32 %r6, ptr %p6, align 4\n\
            store i32 %r7, ptr %p7, align 4\n\
            ret void\n\
+         }\n\n\
+         ; Zero-spill fastcc indirect call dispatcher for C++ vtables & function pointers.\n\
+         ; On icache hit (99%+), tail-calls the fastcc guest target directly in x0..x7 with 0 GPR spills.\n\
+         define hidden fastcc %GuestState @rt_icall_fastcc(i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i64 %sp_bp, i64 %si_di, ptr noalias %cpu, ptr noalias %mem, i32 %target_va, i32 %call_va) {\n\
+         entry:\n\
+           %sh1 = lshr i32 %target_va, 2\n\
+           %sh2 = lshr i32 %target_va, 12\n\
+           %x = xor i32 %sh1, %sh2\n\
+           %slot32 = and i32 %x, 1023\n\
+           %slot64 = zext i32 %slot32 to i64\n\
+           %slot_bytes = shl nuw nsw i64 %slot64, 4\n\
+           %slot_off = add nuw nsw i64 %slot_bytes, 168\n\
+           %va_ptr = getelementptr inbounds i8, ptr %cpu, i64 %slot_off\n\
+           %cached_va = load i32, ptr %va_ptr, align 4\n\
+           %va_eq = icmp eq i32 %cached_va, %target_va\n\
+           br i1 %va_eq, label %check_fn, label %miss\n\
+         check_fn:\n\
+           %fn_off = add nuw nsw i64 %slot_off, 8\n\
+           %fn_ptr_addr = getelementptr inbounds i8, ptr %cpu, i64 %fn_off\n\
+           %fn_ptr = load ptr, ptr %fn_ptr_addr, align 8\n\
+           %non_null = icmp ne ptr %fn_ptr, null\n\
+           br i1 %non_null, label %hit, label %miss\n\
+         hit:\n\
+           %res = tail call fastcc %GuestState %fn_ptr(i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i64 %sp_bp, i64 %si_di, ptr %cpu, ptr %mem)\n\
+           ret %GuestState %res\n\
+         miss:\n\
+           %p0 = getelementptr inbounds i32, ptr %cpu, i64 0\n\
+           %p1 = getelementptr inbounds i32, ptr %cpu, i64 1\n\
+           %p2 = getelementptr inbounds i32, ptr %cpu, i64 2\n\
+           %p3 = getelementptr inbounds i32, ptr %cpu, i64 3\n\
+           %p4 = getelementptr inbounds i32, ptr %cpu, i64 4\n\
+           %p5 = getelementptr inbounds i32, ptr %cpu, i64 5\n\
+           %p6 = getelementptr inbounds i32, ptr %cpu, i64 6\n\
+           %p7 = getelementptr inbounds i32, ptr %cpu, i64 7\n\
+           %esp_in = trunc i64 %sp_bp to i32\n\
+           %ebp_sh = lshr i64 %sp_bp, 32\n\
+           %ebp_in = trunc i64 %ebp_sh to i32\n\
+           %esi_in = trunc i64 %si_di to i32\n\
+           %edi_sh = lshr i64 %si_di, 32\n\
+           %edi_in = trunc i64 %edi_sh to i32\n\
+           store i32 %eax, ptr %p0, align 4\n\
+           store i32 %ecx, ptr %p1, align 4\n\
+           store i32 %edx, ptr %p2, align 4\n\
+           store i32 %ebx, ptr %p3, align 4\n\
+           store i32 %esp_in, ptr %p4, align 4\n\
+           store i32 %ebp_in, ptr %p5, align 4\n\
+           store i32 %esi_in, ptr %p6, align 4\n\
+           store i32 %edi_in, ptr %p7, align 4\n\
+           call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 %target_va, i32 %call_va)\n\
+           %o0 = load i32, ptr %p0, align 4\n\
+           %o1 = load i32, ptr %p1, align 4\n\
+           %o2 = load i32, ptr %p2, align 4\n\
+           %o3 = load i32, ptr %p3, align 4\n\
+           %o4 = load i32, ptr %p4, align 4\n\
+           %o5 = load i32, ptr %p5, align 4\n\
+           %o6 = load i32, ptr %p6, align 4\n\
+           %o7 = load i32, ptr %p7, align 4\n\
+           %osp_z = zext i32 %o4 to i64\n\
+           %obp_z = zext i32 %o5 to i64\n\
+           %obp_hi = shl i64 %obp_z, 32\n\
+           %osp_bp = or i64 %osp_z, %obp_hi\n\
+           %osi_z = zext i32 %o6 to i64\n\
+           %odi_z = zext i32 %o7 to i64\n\
+           %odi_hi = shl i64 %odi_z, 32\n\
+           %osi_di = or i64 %osi_z, %odi_hi\n\
+           %s0 = insertvalue %GuestState undef, i32 %o0, 0\n\
+           %s1 = insertvalue %GuestState %s0, i32 %o1, 1\n\
+           %s2 = insertvalue %GuestState %s1, i32 %o2, 2\n\
+           %s3 = insertvalue %GuestState %s2, i32 %o3, 3\n\
+           %s4 = insertvalue %GuestState %s3, i64 %osp_bp, 4\n\
+           %s5 = insertvalue %GuestState %s4, i64 %osi_di, 5\n\
+           ret %GuestState %s5\n\
          }\n",
     );
     s

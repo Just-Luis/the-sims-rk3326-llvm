@@ -93,6 +93,7 @@ pub(super) fn run_llvm_diff_cases(
         pgo_generate: false,
         pgo_profile_path: None,
         pgo_hot_funcs: None,
+        opt_level: None,
         checked_memory,
         sync_flags_at_boundary: true,
     };
@@ -548,6 +549,7 @@ fn m1_emit_and_verify_differential_and_cortex_a35_gates() {
         pgo_generate: false,
         pgo_profile_path: None,
         pgo_hot_funcs: None,
+        opt_level: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
@@ -781,6 +783,7 @@ fn m1_cortex_a35_codegen_inspection() {
         pgo_generate: false,
         pgo_profile_path: None,
         pgo_hot_funcs: None,
+        opt_level: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
@@ -880,6 +883,7 @@ fn m2_seh_unwind_and_warmboot_resume() {
         pgo_generate: false,
         pgo_profile_path: None,
         pgo_hot_funcs: None,
+        opt_level: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };
@@ -1026,6 +1030,7 @@ fn m6_inline_iat_shims_and_bucket1_hooks() {
         pgo_generate: false,
         pgo_profile_path: None,
         pgo_hot_funcs: None,
+        opt_level: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
     };

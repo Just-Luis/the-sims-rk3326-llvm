@@ -64,7 +64,7 @@ pub(super) fn rasterize_triangles(
         let max_bands = pool_max_bands();
         let (min_tris, min_area, min_rows) = thresholds();
         if max_bands >= 2
-            && (tris.len() >= min_tris || total_area >= min_area)
+            && (total_area >= min_area || (tris.len() >= min_tris && total_area >= 1536))
             && span_rows >= min_rows * 2
         {
             let bands = (span_rows / min_rows).clamp(2, max_bands as i32) as usize;

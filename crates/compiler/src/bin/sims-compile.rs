@@ -16,6 +16,7 @@ fn usage() -> ! {
            --pgo-generate       Emit -fprofile-generate instrumented build\n\
            --pgo-use <PROFDATA> Emit -fprofile-use=<PROFDATA> optimized build\n\
            --pgo-hot-funcs <F>  File of executed fn_XXXXXXXX/hex VAs (others keep minsize optsize)\n\
+           --opt-level <LVL>    Optimization level: Os | O2 | O3 (default: O3 for PGO-use)\n\
            --checked-memory     Enable per-access guest memory bounds checks\n"
     );
     std::process::exit(2);
@@ -72,6 +73,13 @@ fn main() {
                 }
                 println!("[sims-compile] loaded {} hot PGO functions from {p}", set.len());
                 config.pgo_hot_funcs = Some(set);
+            }
+            "--opt-level" => {
+                let lvl = args.next().unwrap_or_else(|| usage());
+                match lvl.as_str() {
+                    "Os" | "O2" | "O3" => config.opt_level = Some(lvl),
+                    _ => usage(),
+                }
             }
             "--checked-memory" => config.checked_memory = true,
             "-h" | "--help" => usage(),

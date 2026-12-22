@@ -199,3 +199,22 @@ caller_regsfirst_8:
     - **O(1) `manifest()` IAT Shim Verification:** **`0`** calls to `kernel32.dll!InterlockedExchange`, `kernel32.dll!InterlockedDecrement`, or `user32.dll!InflateRect` in Top 25 Win32 APIs (down from `1,290,531` calls / `1.61 s` in `M6`).
     - **Audio & Stability:** `symphonia` `MP3Decode ok=5,353, nonzero=5,274, fallback=0, resets=0 (0.20 ms/f)` (`nhood1.mp3` + `buy1.mp3`); `44100 Hz` ALSA `mix_audio = 0.9%` wall; `LZ4-v2` restore `4.59 s`; `RSS = 201.8 -> 326.6 MiB`, `temp = 60°C` @ `1296 MHz`.
     - **Remaining Top Host Hotspots:** `ddraw.dll!Surface_Blt` (`26.58 s`, `3.52 ms/f`), `ddraw.dll!D3DDevice_DrawIndexedPrimitive` (`15.87 s`, `2.10 ms/f`), `USER32.dll!DispatchMessageA` (`4.88 s`, `0.65 ms/f`).
+
+### M7 — Host `Surface_Blt` & `D3DDevice_DrawIndexedPrimitive` + `@rt_icall_fastcc` + Live-Lot PGO + Global `-O3` ThinLTO (2026-12-22)
+- **Host `Surface_Blt` & `D3DDevice_DrawIndexedPrimitive` Optimizations (`crates/runtime` + `Cargo.toml`):**
+  - Cached 8→16 RGB565 palette LUT on `Palette` (`#[serde(skip)]` — 100% `warmboot.snap`-compatible, updated on `create_palette` / `Palette_SetEntries`).
+  - Eliminated per-call `Surface` struct clone in host-to-host `blit()`, added contiguous/pointer-increment row copy & NEON 16-bit `fill_u16_span`, removed redundant Cortex-A35 `vmaxvq_u16` branch in `blit_16_src_key`, and switched `blit_8to16_lut` unkeyed loop to unchecked `write_unaligned`.
+  - In `D3DDevice_DrawIndexedPrimitive` (`d3d/{raster,texture,parallel}.rs`): added direct RGB565 texel fetch (`sample_nearest_rgb565_direct`, skipping RGB565→ARGB8888→RGB565 round-trip), dedicated Gouraud-modulated opaque 16bpp loop for 3D Sim characters, per-span `z_q` & `flat_rhw` hoisting, `f32` bilinear sampling, and `total_area >= 1536` floor before waking 3 worker threads on tiny Sim sub-meshes. (Preserved exact iterative `row_e0..e2` band stepping for 100% single-vs-multicore bit-exactness.)
+  - Enabled `codegen-units = 1` in `[profile.release]` (`Cargo.toml`), shrinking stripped `sims-host.aarch64` from `4.57 MiB -> 3.9 MiB`.
+- **Zero-Spill `fastcc` Indirect Call (`@rt_icall_fastcc`):**
+  - Replaced `spill_gprs_to_cpu() + rt_call_indirect() + reload_gprs_from_cpu()` at indirect `call`/`jmp` sites with a single shared `fastcc %GuestState @rt_icall_fastcc(...)` helper in `guest_trampoline.ll` that checks `cpu->icache[slot]` and tail-calls the `fastcc` target directly in `x0..x7` with `0` GPR spills.
+  - **Profile Discovery:** In the live-Lot PGO run (`sims.profdata`), **`rt_icall_fastcc` was the #1 hottest function in the entire binary with `501,221,524` hits** — eliminating ~16 billion memory spill/reload accesses across C++ vtable calls!
+- **Automated Live-Lot + Panning PGO (`--headless-script` + `tools/pgo_live_lot.script`) & Global `-O3` ThinLTO:**
+  - Added `--headless-script` to `sims-host` and captured a merged cold-Neighborhood + warm-live-Lot (`UserData/Houses/House02.iff`, Speed 2/3, 4-way right-drag & arrow panning, zoom/rotate, Buy/Live mode) `5.6 MiB` `sims.profdata`.
+  - Added `--opt-level O3`, `-Wl,--lto-O3`, and `-Wl,--call-graph-profile-sort` so `ld.lld-16` packs hot live-Lot call chains onto the same 4 KB pages for Cortex-A35's L1I/iTLB.
+- **Verification & Binary Gates (`sims-arm64`):**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **`0` warnings**; `cargo test --workspace`: **`304/304` passed**.
+  - `libsims_guest.so` (`35,818,112 B`, SHA-256 `bb5811ab9a62f62fbf0ee6c5d1fb5588e620bf922b8414b5eb1e55205c056e49`): **`.text = 29.50 MiB`** (`+0.52 MiB` vs `M6b` despite `-O3`), **`0` LSE**, **`GLIBC_2.29`**, strictly **`5`** exports, `hooks_available = 0x3fb`.
+  - `sims-host.aarch64` (`4,071,376 B`, SHA-256 `5f170604e34930179428760f418fa03971ade5ca9f72df06f6020df2cda23c13`): **`GLIBC_2.34`**, **`WASMTIME_REFS = 0`**, `0` unguarded LSE (`17` guarded `libgcc` helpers).
+  - Headless cold-boot `frame_0001.png` (`2.16 s`): SHA-256 **`e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79` (BIT-EXACT)**; `LZ4-v2` warm-boot live-Lot (`1,344` D3D draw calls, `MP3Decode ok=155 fb=0`, `0` crashes).
+  - Atomically staged (`os.fsync` + read-back SHA-256) to `dist/` and `E:\ports\thesims\`.

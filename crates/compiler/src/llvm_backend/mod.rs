@@ -48,6 +48,9 @@ pub struct LlvmBackendConfig {
     /// this set compile at full `-O2` + ThinLTO + PGO while `0`-count cold functions retain
     /// `minsize optsize` to stay comfortably within the RK3326 `.text <= 25.00 MiB` budget.
     pub pgo_hot_funcs: Option<HashSet<u32>>,
+    /// Optimization level override for Clang/ThinLTO (`"Os"`, `"O2"`, or `"O3"`).
+    /// When `None`, defaults to `"O3"` for PGO-use, `"O2"` for PGO-generate, and `"Os"` otherwise.
+    pub opt_level: Option<String>,
     pub checked_memory: bool,
     /// When `true` (ISA differential test mode), unpack/pack `cpu->regs[FLAGS]` at function
     /// entry/exit so tests can inspect every EFLAGS bit. Always `false` in production builds.
@@ -63,6 +66,7 @@ impl Default for LlvmBackendConfig {
             pgo_generate: false,
             pgo_profile_path: None,
             pgo_hot_funcs: None,
+            opt_level: None,
             checked_memory: false,
             sync_flags_at_boundary: false,
         }

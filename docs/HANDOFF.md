@@ -21,7 +21,7 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M0`–`M6` (`DONE`)** — Register-pinned LLVM 16 IR + ThinLTO + PGO + Bucket #1 selective hooks (`hooks_available = 0x3fb`, 16 inline Win32 IAT shims, SmoothPan/Pan-LOD/`symphonia` MP3 bridges, 9 algorithmic rewrites, 14 ARM64 NEON kernels, live-Lot PGO promotion) verified & staged for RG351MP real-hardware benchmark.
+- **Current Milestone:** **`M0`–`M7` (`DONE`)** — Host `Surface_Blt` & `D3DDevice_DrawIndexedPrimitive` optimizations (`sims-host.aarch64`), `@rt_icall_fastcc` zero-spill C++ vtable dispatch, automated live-Lot + panning PGO (`--headless-script`), and global `-O3` ThinLTO + `--call-graph-profile-sort` (`libsims_guest.so`) verified & atomically staged to `dist/` and `E:\ports\thesims\`.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
@@ -55,10 +55,12 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (All Milestones `M0`–`M6b` Verified on RG351MP)
+## 4. Next Steps (`M7` Staged — Awaiting RG351MP Hardware `sims.log`)
 
-All planned milestones **`M0`–`M6b`** are **`DONE`** and verified on real RG351MP hardware (`M6b`: **`53.5–55.3 FPS`** Neighborhood, **`44.1–51.9 FPS`** live Lot steady-state, **`38.10 FPS` (`26.2 ms/f`)** session average across `7,546` frames — `Guest 18.4 ms/f`, `Host 7.9 ms/f`, `0` lowercase IAT shim misses, `MP3Decode ok=5353 fb=0`, `0` crashes, `ExitProcess(0)`).
+Both `M7` binaries are verified and atomically staged (`os.fsync` + read-back SHA-256) to `dist/` and `E:\ports\thesims\`:
+- `libsims_guest.so` (`35,818,112 B`, `.text = 29.50 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `bb5811ab9a62f62fbf0ee6c5d1fb5588e620bf922b8414b5eb1e55205c056e49`)
+- `sims-host.aarch64` (`4,071,376 B`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `5f170604e34930179428760f418fa03971ade5ca9f72df06f6020df2cda23c13`)
 
-Optional future polish if desired:
-1. **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation):** Snapshot clean World framebuffer right after `HouseViewer::Draw` (`0x004a8b45`) + NEON HUD diff so `SIMS_GPU_SMOOTH_PAN="1"` gives artifact-free 60 FPS visual panning on Mali-G31.
-2. **Host Blit / D3D Tuning:** `ddraw.dll!Surface_Blt` (`3.52 ms/f`) and `ddraw.dll!D3DDevice_DrawIndexedPrimitive` (`2.10 ms/f`) are now the top remaining host hotspots.
+Next:
+1. Safely eject `E:`, benchmark on RG351MP (enter live Lot, pan, Buy/Live mode), and compare `E:\ports\thesims\sims.log` against `M6b` (`38.10 FPS` avg, `Surface_Blt 3.52 ms/f`, `D3DDevice_DrawIndexedPrimitive 2.10 ms/f`, `Guest 18.4 ms/f`).
+2. Optional follow-ups: **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation)** for artifact-free 60 FPS Mali-G31 visual panning, and final PortMaster zip packaging (`tools/package_portmaster.sh`).

@@ -1,0 +1,33 @@
+# Automated headless live-Lot gameplay + camera panning PGO script (800x600 Neighborhood 1).
+# Timestamps are in milliseconds relative to the first rendered Neighborhood frame.
+#
+# Phase 1: Click Goth house (Lot 5, upper-right-center of Neighborhood 1) to enter live Lot.
+#          Also click the "Play" / dialog confirm if the family info modal appears.
+1500 move 555 245
+2000 click 555 245
+3500 click 555 245
+# If a family dialog pops up, click the bottom-right checkmark / play button area or center house:
+5000 click 400 300
+
+# Phase 2: Once inside the live Lot (~10s+), run at Speed 2 & Speed 3 so SimAntics + 3D Sims animate.
+12000 key 0x32 tap
+14000 key 0x33 tap
+
+# Phase 3: Sustained 4-way camera panning (Right-Mouse drag + Arrow keys) to profile live-Lot redraw & scrolling.
+15000 rdrag 400 300 220 200 1800
+17500 rdrag 400 300 580 380 1800
+20000 keyhold 0x27 1600
+22000 keyhold 0x28 1600
+24000 keyhold 0x25 1600
+26000 keyhold 0x26 1600
+
+# Phase 4: Zoom in/out (+ / -), rotate camera (, / .), and toggle Buy Mode (F2) -> Live Mode (F1).
+28500 key 0xBB tap
+30000 key 0xBD tap
+31500 key 0xBC tap
+33500 key 0xBE tap
+35500 key 0x71 tap
+37500 rdrag 400 300 260 220 1500
+39500 key 0x70 tap
+41000 key 0x33 tap
+42000 keyhold 0x27 1500

@@ -596,6 +596,9 @@ impl PreparedTri {
             if !alpha_test && tex_passthrough && !tex_linear {
                 if let Some(tex) = tex_ref {
                     let fmt = tex_fmt.unwrap();
+                    let direct_565 =
+                        fmt == texture::TexFmt::Rgb565 && tex.color_key.is_none();
+                    let dz_q_dx = dz_dx * 65535.0;
                     for y in y_start..=y_end {
                         let mut x0 = left;
                         let mut x1 = right;
@@ -611,10 +614,17 @@ impl PreparedTri {
                             let w0 = e0 * inv_area;
                             let w1 = e1 * inv_area;
                             let w2 = e2 * inv_area;
-                            let mut z = az * w0 + bz * w1 + cz * w2;
+                            let mut z_q = (az * w0 + bz * w1 + cz * w2) * 65535.0;
                             let mut rhw = arhw * w0 + brhw * w1 + crhw * w2;
                             let mut u_w = au * w0 + bu * w1 + cu * w2;
                             let mut v_w = av * w0 + bv * w1 + cv * w2;
+                            let (mut u_step, mut v_step) = (du_dx, dv_dx);
+                            if flat_rhw {
+                                u_w *= flat_inv_rhw;
+                                v_w *= flat_inv_rhw;
+                                u_step *= flat_inv_rhw;
+                                v_step *= flat_inv_rhw;
+                            }
 
                             let ly = y as usize - y_off;
                             let row_pix = &mut s.pixels[ly * pitch..];
@@ -627,8 +637,8 @@ impl PreparedTri {
                                     && (e2 > 0.0 || (e2 == 0.0 && tl2));
                                 if in_tri {
                                     entered = true;
-                                    if (0.0..=1.0).contains(&z) {
-                                        let q16 = (z * 65535.0 + 0.5) as u16;
+                                    if (0.0..=65535.0).contains(&z_q) {
+                                        let q16 = (z_q + 0.5) as u16;
                                         let off = (x as usize) * 2;
                                         let depth_pass = !z_enable
                                             || compare_u16(
@@ -637,13 +647,18 @@ impl PreparedTri {
                                                 u16::from_le_bytes([row_z[off], row_z[off + 1]]),
                                             );
                                         if depth_pass && (flat_rhw || rhw != 0.0) {
-                                            let inv_r = if flat_rhw { flat_inv_rhw } else { 1.0 / rhw };
-                                            let sample = tex.sample_nearest_fast(
-                                                u_w * inv_r,
-                                                v_w * inv_r,
-                                                fmt,
-                                            );
-                                            let c16 = pack_rgb565(sample);
+                                            let (tu, tv) = if flat_rhw {
+                                                (u_w, v_w)
+                                            } else {
+                                                let inv_r = 1.0 / rhw;
+                                                (u_w * inv_r, v_w * inv_r)
+                                            };
+                                            let c16 = if direct_565 {
+                                                tex.sample_nearest_rgb565_direct(tu, tv)
+                                                    .to_le_bytes()
+                                            } else {
+                                                pack_rgb565(tex.sample_nearest_fast(tu, tv, fmt))
+                                            };
                                             row_pix[off] = c16[0];
                                             row_pix[off + 1] = c16[1];
                                             if z_write {
@@ -660,10 +675,125 @@ impl PreparedTri {
                                 e0 += de0_dx;
                                 e1 += de1_dx;
                                 e2 += de2_dx;
-                                z += dz_dx;
+                                z_q += dz_q_dx;
                                 rhw += drhw_dx;
-                                u_w += du_dx;
-                                v_w += dv_dx;
+                                u_w += u_step;
+                                v_w += v_step;
+                            }
+                        }
+                        row_e0 += de0_dy;
+                        row_e1 += de1_dy;
+                        row_e2 += de2_dy;
+                    }
+                    return pixels;
+                }
+            }
+            // Fast Gouraud-modulated opaque RGB565 path (3D Sim characters):
+            // skips alpha interpolation, diffuse ARGB packing, and generic texture::combine().
+            let tex_modulate = !alpha_test
+                && !tex_linear
+                && p.stage[0] == 4
+                && p.stage[1] == 2
+                && (p.stage[2] == 0 || p.stage[2] == 1);
+            if tex_modulate {
+                if let Some(tex) = tex_ref {
+                    let fmt = tex_fmt.unwrap();
+                    let dz_q_dx = dz_dx * 65535.0;
+                    for y in y_start..=y_end {
+                        let mut x0 = left;
+                        let mut x1 = right;
+                        if clip_edge_span(row_e0, de0_dx, left, &mut x0, &mut x1)
+                            && clip_edge_span(row_e1, de1_dx, left, &mut x0, &mut x1)
+                            && clip_edge_span(row_e2, de2_dx, left, &mut x0, &mut x1)
+                        {
+                            let dx_start = (x0 - left) as f32;
+                            let mut e0 = row_e0 + dx_start * de0_dx;
+                            let mut e1 = row_e1 + dx_start * de1_dx;
+                            let mut e2 = row_e2 + dx_start * de2_dx;
+
+                            let w0 = e0 * inv_area;
+                            let w1 = e1 * inv_area;
+                            let w2 = e2 * inv_area;
+                            let mut z_q = (az * w0 + bz * w1 + cz * w2) * 65535.0;
+                            let mut rhw = arhw * w0 + brhw * w1 + crhw * w2;
+                            let mut u_w = au * w0 + bu * w1 + cu * w2;
+                            let mut v_w = av * w0 + bv * w1 + cv * w2;
+                            let (mut u_step, mut v_step) = (du_dx, dv_dx);
+                            if flat_rhw {
+                                u_w *= flat_inv_rhw;
+                                v_w *= flat_inv_rhw;
+                                u_step *= flat_inv_rhw;
+                                v_step *= flat_inv_rhw;
+                            }
+                            let mut cr = ac[0] * w0 + bc[0] * w1 + cc[0] * w2;
+                            let mut cg = ac[1] * w0 + bc[1] * w1 + cc[1] * w2;
+                            let mut cb = ac[2] * w0 + bc[2] * w1 + cc[2] * w2;
+
+                            let ly = y as usize - y_off;
+                            let row_pix = &mut s.pixels[ly * pitch..];
+                            let row_z = &mut z_bytes[ly * z_pitch..];
+                            let mut entered = false;
+
+                            for x in x0..=x1 {
+                                let in_tri = (e0 > 0.0 || (e0 == 0.0 && tl0))
+                                    && (e1 > 0.0 || (e1 == 0.0 && tl1))
+                                    && (e2 > 0.0 || (e2 == 0.0 && tl2));
+                                if in_tri {
+                                    entered = true;
+                                    if (0.0..=65535.0).contains(&z_q) {
+                                        let q16 = (z_q + 0.5) as u16;
+                                        let off = (x as usize) * 2;
+                                        let depth_pass = !z_enable
+                                            || compare_u16(
+                                                z_func,
+                                                q16,
+                                                u16::from_le_bytes([row_z[off], row_z[off + 1]]),
+                                            );
+                                        if depth_pass && (flat_rhw || rhw != 0.0) {
+                                            let (tu, tv) = if flat_rhw {
+                                                (u_w, v_w)
+                                            } else {
+                                                let inv_r = 1.0 / rhw;
+                                                (u_w * inv_r, v_w * inv_r)
+                                            };
+                                            let sample = tex.sample_nearest_fast(tu, tv, fmt);
+                                            let dr = (cr.clamp(0.0, 255.0) + 0.5) as u32;
+                                            let dg = (cg.clamp(0.0, 255.0) + 0.5) as u32;
+                                            let db = (cb.clamp(0.0, 255.0) + 0.5) as u32;
+                                            let tr = ((sample >> 16) & 255) * dr + 128;
+                                            let tg = ((sample >> 8) & 255) * dg + 128;
+                                            let tb = (sample & 255) * db + 128;
+                                            let r = (tr + (tr >> 8)) >> 8;
+                                            let g = (tg + (tg >> 8)) >> 8;
+                                            let b = (tb + (tb >> 8)) >> 8;
+                                            let c16 = ((((r >> 3) & 31) << 11)
+                                                | (((g >> 2) & 63) << 5)
+                                                | ((b >> 3) & 31))
+                                                as u16;
+                                            let cb_out = c16.to_le_bytes();
+                                            row_pix[off] = cb_out[0];
+                                            row_pix[off + 1] = cb_out[1];
+                                            if z_write {
+                                                let qb = q16.to_le_bytes();
+                                                row_z[off] = qb[0];
+                                                row_z[off + 1] = qb[1];
+                                            }
+                                            pixels += 1;
+                                        }
+                                    }
+                                } else if entered {
+                                    break;
+                                }
+                                e0 += de0_dx;
+                                e1 += de1_dx;
+                                e2 += de2_dx;
+                                z_q += dz_q_dx;
+                                rhw += drhw_dx;
+                                u_w += u_step;
+                                v_w += v_step;
+                                cr += dr_dx;
+                                cg += dg_dx;
+                                cb += db_dx;
                             }
                         }
                         row_e0 += de0_dy;

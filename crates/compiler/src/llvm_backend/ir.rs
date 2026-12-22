@@ -87,6 +87,7 @@ pub fn emit_shard_header(
     s.push_str(
         "declare hidden void @rt_dispatch_import(ptr, ptr, i32, i32)\n\
          declare hidden void @rt_call_indirect(ptr, ptr, i32, i32)\n\
+         declare hidden fastcc %GuestState @rt_icall_fastcc(i32, i32, i32, i32, i64, i64, ptr, ptr, i32, i32)\n\
          declare hidden void @rt_trap(ptr, i32, i32)\n\
          declare hidden void @rt_cpu_helper(ptr, ptr, i32)\n\
          declare hidden double @rt_round_ctrl(double, i32)\n\

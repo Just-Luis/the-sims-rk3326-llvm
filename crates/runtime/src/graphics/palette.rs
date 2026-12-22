@@ -26,12 +26,14 @@ impl Graphics {
             entry.copy_from_slice(bytes);
         }
         let id = self.object(p, modules, Kind::Palette)?;
+        let rgb565_lut = Some(entries_to_rgb565_lut(&entries));
         self.palettes.insert(
             id,
             Palette {
                 flags: a[1],
                 count,
                 entries,
+                rgb565_lut,
             },
         );
         write_u32(p, a[3], id)?;
@@ -77,6 +79,7 @@ impl Graphics {
             for (entry, bytes) in entries.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
                 entry.copy_from_slice(bytes);
             }
+            palette.rgb565_lut = Some(entries_to_rgb565_lut(&palette.entries));
             let primary = self
                 .surfaces
                 .iter()

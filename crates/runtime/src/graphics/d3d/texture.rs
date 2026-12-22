@@ -45,6 +45,29 @@ impl TextureSampler<'_> {
         }
     }
 
+    /// Direct 16-bit RGB565 texel fetch for opaque passthrough (`TexFmt::Rgb565`, no color key),
+    /// bypassing the RGB565 -> ARGB8888 -> RGB565 expansion/repack round-trip.
+    #[inline(always)]
+    pub fn sample_nearest_rgb565_direct(&self, u: f32, v: f32) -> u16 {
+        if !u.is_finite() || !v.is_finite() || self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        let xi = (u * self.width as f32).floor() as i64;
+        let yi = (v * self.height as f32).floor() as i64;
+        let x = coordinate(xi, i64::from(self.width), self.address_u);
+        let y = coordinate(yi, i64::from(self.height), self.address_v);
+        if x < 0 || y < 0 {
+            let b = self.border;
+            return (((b >> 19) & 31) << 11 | ((b >> 10) & 63) << 5 | ((b >> 3) & 31)) as u16;
+        }
+        let offset = (y as usize) * (self.pitch as usize) + (x as usize) * 2;
+        if let Some(src) = self.pixels.get(offset..offset + 2) {
+            u16::from_le_bytes([src[0], src[1]])
+        } else {
+            0
+        }
+    }
+
     #[inline(always)]
     pub fn sample_nearest_fast(&self, u: f32, v: f32, fmt: TexFmt) -> u32 {
         if !u.is_finite() || !v.is_finite() || self.width == 0 || self.height == 0 {
@@ -153,8 +176,8 @@ impl TextureSampler<'_> {
         if !self.linear {
             return self.texel(x.floor() as i64, y.floor() as i64);
         }
-        let x = x - 0.5;
-        let y = y - 0.5;
+        let x = (u as f32) * (self.width as f32) - 0.5;
+        let y = (v as f32) * (self.height as f32) - 0.5;
         let ix = x.floor();
         let iy = y.floor();
         let fx = x - ix;
@@ -164,27 +187,29 @@ impl TextureSampler<'_> {
         let c10 = self.texel(px.saturating_add(1), py);
         let c01 = self.texel(px, py.saturating_add(1));
         let c11 = self.texel(px.saturating_add(1), py.saturating_add(1));
-        let w00 = (1.0 - fx) * (1.0 - fy);
-        let w10 = fx * (1.0 - fy);
-        let w01 = (1.0 - fx) * fy;
+        let omx = 1.0f32 - fx;
+        let omy = 1.0f32 - fy;
+        let w00 = omx * omy;
+        let w10 = fx * omy;
+        let w01 = omx * fy;
         let w11 = fx * fy;
-        let r = ((c00 >> 16) & 255) as f64 * w00
-            + ((c10 >> 16) & 255) as f64 * w10
-            + ((c01 >> 16) & 255) as f64 * w01
-            + ((c11 >> 16) & 255) as f64 * w11;
-        let g = ((c00 >> 8) & 255) as f64 * w00
-            + ((c10 >> 8) & 255) as f64 * w10
-            + ((c01 >> 8) & 255) as f64 * w01
-            + ((c11 >> 8) & 255) as f64 * w11;
-        let b = (c00 & 255) as f64 * w00
-            + (c10 & 255) as f64 * w10
-            + (c01 & 255) as f64 * w01
-            + (c11 & 255) as f64 * w11;
-        let a = (c00 >> 24) as f64 * w00
-            + (c10 >> 24) as f64 * w10
-            + (c01 >> 24) as f64 * w01
-            + (c11 >> 24) as f64 * w11;
-        pack_color([r, g, b, a])
+        let r = ((c00 >> 16) & 255) as f32 * w00
+            + ((c10 >> 16) & 255) as f32 * w10
+            + ((c01 >> 16) & 255) as f32 * w01
+            + ((c11 >> 16) & 255) as f32 * w11;
+        let g = ((c00 >> 8) & 255) as f32 * w00
+            + ((c10 >> 8) & 255) as f32 * w10
+            + ((c01 >> 8) & 255) as f32 * w01
+            + ((c11 >> 8) & 255) as f32 * w11;
+        let b = (c00 & 255) as f32 * w00
+            + (c10 & 255) as f32 * w10
+            + (c01 & 255) as f32 * w01
+            + (c11 & 255) as f32 * w11;
+        let a = (c00 >> 24) as f32 * w00
+            + (c10 >> 24) as f32 * w10
+            + (c01 >> 24) as f32 * w01
+            + (c11 >> 24) as f32 * w11;
+        pack_color([f64::from(r), f64::from(g), f64::from(b), f64::from(a)])
     }
     #[inline]
     fn texel(&self, x: i64, y: i64) -> u32 {

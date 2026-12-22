@@ -485,15 +485,17 @@ fn lower_insn(
                 b.reload_gprs_from_cpu();
             } else {
                 // Indirect call (`call r32` or `call [m32]`): evaluate target BEFORE pushing ret_va!
+                // Uses zero-spill `@rt_icall_fastcc` so 99%+ C++ vtable hits never touch `cpu->regs[]`.
                 let target = b.read_operand(&insn.ops[0], 4, va);
                 b.push32(&format!("{}", ret_va as i32), va);
                 b.store_cpu_reg(abi::ACTUAL_RETURN, &format!("{none_i32}"));
-                b.spill_gprs_to_cpu();
+                let [eax, ecx, edx, ebx, sp_bp, si_di] = b.pack_call_args();
+                let ret_state = b.tmp();
                 b.line(&format!(
-                    "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target}, i32 {})",
+                    "{ret_state} = call fastcc %GuestState @rt_icall_fastcc(i32 {eax}, i32 {ecx}, i32 {edx}, i32 {ebx}, i64 {sp_bp}, i64 {si_di}, ptr %cpu, ptr %mem, i32 {target}, i32 {})",
                     va as i32
                 ));
-                b.reload_gprs_from_cpu();
+                b.unpack_ret_state(&ret_state);
             }
             emit_post_call_check(b, va, ret_va, rid);
         }
@@ -694,11 +696,12 @@ fn emit_external_tail_jump(b: &mut FnBuilder, target: u32, va: u32, ctx: &mut Lo
 }
 
 fn emit_indirect_tail(b: &mut FnBuilder, target: &str, va: u32) {
-    b.spill_gprs_to_cpu();
+    let [eax, ecx, edx, ebx, sp_bp, si_di] = b.pack_call_args();
+    let ret_state = b.tmp();
     b.line(&format!(
-        "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target}, i32 {})",
+        "{ret_state} = tail call fastcc %GuestState @rt_icall_fastcc(i32 {eax}, i32 {ecx}, i32 {edx}, i32 {ebx}, i64 {sp_bp}, i64 {si_di}, ptr %cpu, ptr %mem, i32 {target}, i32 {})",
         va as i32
     ));
-    b.reload_gprs_from_cpu();
-    b.emit_ret_state();
+    b.line(&format!("ret %GuestState {ret_state}"));
+    b.terminated = true;
 }

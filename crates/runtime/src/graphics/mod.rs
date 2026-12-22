@@ -139,7 +139,38 @@ struct Palette {
     count: usize,
     #[serde(with = "palette_entries_serde")]
     entries: [[u8; 4]; 256],
+    /// Lazily populated RGB565 LUT for 8bpp->16bpp blits & D3D Pal8 textures.
+    /// Skipped in serde so `warmboot.snap` remains 100% binary-compatible.
+    #[serde(skip)]
+    rgb565_lut: Option<[u16; 256]>,
 }
+
+impl Palette {
+    #[inline]
+    fn rgb565_lut_or_build(&self) -> [u16; 256] {
+        self.rgb565_lut
+            .unwrap_or_else(|| entries_to_rgb565_lut(&self.entries))
+    }
+}
+
+#[inline]
+pub(super) fn entries_to_rgb565_lut(entries: &[[u8; 4]; 256]) -> [u16; 256] {
+    std::array::from_fn(|i| {
+        let [r, g, b, _] = entries[i];
+        ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
+    })
+}
+
+pub(super) const GRAYSCALE_8_TO_16_LUT: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = i as u16;
+        lut[i] = ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3);
+        i += 1;
+    }
+    lut
+};
 /// One completed frame; the host owns it after take_frame and can discard older frames.
 pub struct Frame {
     pub width: u32,
