@@ -45,3 +45,20 @@
 - **Context:** Carrying browser/JS/WASM crates (`web/`, `wasm/`, `translate/emit*`, `crates/tools/`) and legacy `c_backend` micro-hook files cluttered the workspace and coupled compiler changes to legacy browser constraints.
 - **Decision:** Maintain `the-sims-rk3326-llvm` as a pure native 3-crate Rust workspace (`compiler`, `runtime`, `native-host`) with zero WASM dependencies and zero copyrighted game assets or compiled `.ll`/`.bc`/`.so`/`.snap` files committed to git.
 - **Consequences:** Faster builds, simpler code review, and zero browser-WASM baggage.
+
+---
+
+## ADR-006: LLVM 16 Opaque-Pointer IR & Regs-First `fastcc %GuestState` Zero-Spill ABI (`M1` Shootout Winner)
+- **Status:** Accepted (`2026-12-22`)
+- **Context:** On AArch64, passing 10 scalar arguments `(ptr %cpu, ptr %mem, i32 eax..edi)` under `fastcc` or `preserve_mostcc` overflows `x0..x7`, causing **6 stack memory ops** (`esi`/`edi` spilled on every call) and **13 register-to-register `mov`s** (`27` instructions in a 2-call caller). Meanwhile, LLVM `ghccc` on AArch64 is designed for CPS tail-calls and **does not save `x30` (LR)** across `bl` (unsound for normal `call`/`ret`) while incurring a `160`-byte callee-save spill at C boundaries. Furthermore, Debian 12 Bookworm provides official `clang-16`/`llvm-16`/`lld-16`/`libclang-rt-16-dev` with native opaque pointers (`ptr`) and GLIBC 2.36 compatibility.
+- **Decision:**
+  1. Target **LLVM 16** opaque-pointer textual IR (`ptr`), compiled with `clang-16` + `ld.lld-16` (`-mcpu=cortex-a35 -march=armv8-a -mno-outline-atomics`).
+  2. Lock the internal guest calling convention to **Regs-First `fastcc` returning `%GuestState`**:
+     ```llvm
+     %GuestState = type { i32, i32, i32, i32, i64, i64, ptr, ptr }
+     ; w0=eax, w1=ecx, w2=edx, w3=ebx, x4=esp|(ebp<<32), x5=esi|(edi<<32), x6=%cpu, x7=%mem
+     define dso_local fastcc %GuestState @fn_XXXXXXXX(
+         i32 %eax, i32 %ecx, i32 %edx, i32 %ebx,
+         i64 %sp_bp, i64 %si_di, ptr noalias %cpu, ptr noalias %mem)
+     ```
+- **Consequences:** Verified on `sims-arm64` (`clang-16 -O3 -mcpu=cortex-a35`): **0 stack argument spills**, **0 `x19`/`x20` callee-save spills** (`%cpu`/`%mem` stay live in `x6`/`x7` via return value), **0 call-site register `mov` shuffles** (1:1 identical input/output register layout), native sibling tail-call `b`, and **5-instruction leaf / 5-instruction 2-call caller** (a **5.4×** instruction reduction vs naive 10-arg `fastcc`).

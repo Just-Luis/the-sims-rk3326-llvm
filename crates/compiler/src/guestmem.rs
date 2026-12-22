@@ -10,6 +10,12 @@ pub struct GuestMem {
     pages: HashMap<usize, Vec<u8>>,
 }
 
+impl Default for GuestMem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GuestMem {
     pub fn new() -> Self {
         GuestMem {

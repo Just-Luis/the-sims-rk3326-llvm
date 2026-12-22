@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Split basic blocks into resumable call-boundary segments.
 
 use crate::frontend::blocks::Block;

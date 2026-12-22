@@ -27,4 +27,61 @@
 
 ## 2. LLVM IR Backend Findings (`M0`+)
 
-*(Append dated sections here as `M0`–`M5` toolchain checks, `fastcc` codegen audits, differential parity runs, ThinLTO/PGO builds, and RG351MP benchmarks complete.)*
+### `M0` Toolchain Audit & Clean Baseline (`2026-12-22`, `sims-arm64`)
+- **Host OS & libc:** Debian 12 Bookworm ARM64 (`Linux 6.1.0-59-cloud-arm64`), **`GLIBC 2.36`** (`ldd (Debian GLIBC 2.36-9+deb12u15) 2.36`).
+- **Rust Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1`.
+- **LLVM / Clang / LLD / Ninja:**
+  - Installed official Debian 12 **`LLVM 16.0.6`** suite (`clang-16`, `opt-16`, `llvm-as-16`, `llvm-dis-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`) alongside default LLVM 14.0.6 (`libclang-rt-14-dev` also installed) and `ninja 1.11.1`.
+  - **PGO Smoke Verified:** `clang-16 -O2 -mcpu=cortex-a35 -march=armv8-a -mno-outline-atomics -fprofile-generate=...` -> run -> `llvm-profdata-16 merge` passed (`632 B` `.profdata` produced).
+- **Clean Workspace Baseline:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **`0` warnings**.
+  - `cargo test --workspace`: **`290` passed, `0` failed** (`sims-compiler`: `10`, `sims-host`: `32`, `sims-runtime` unit: `229` + `3` ignored, `sims-runtime` integration: `19`).
+  - `bash -n` + `CR=0` verified on `portmaster/The Sims.sh`, `tools/gcp_vm_setup.sh`, `tools/package_portmaster.sh`, and `.cfg` files.
+
+### `M1` ARM64 Calling-Convention Shootout (`2026-12-22`, `clang-16 -O3 -mcpu=cortex-a35 -march=armv8-a -mno-outline-atomics`)
+Benchmarked non-specialized `dso_local noinline` `@leaf` (1 guest load + 2 ALU updates) and `@caller` (2 consecutive calls to `@leaf` with live state across calls):
+
+| Variant | Leaf Insns | Caller Insns | Arg Stack Spills | Callee-Save Spills | Notes |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `fastcc` 10-arg (`cpu, mem, eax..edi -> %Regs8`) | 12 | 27 | 2 (leaf) + 4 (caller) | `x30, x19` | Spills `esi`/`edi` onto stack on every call; 13 `mov` shuffles |
+| `preserve_mostcc` 10-arg | 12 | 29 | 2 (leaf) + 4 (caller) | `x9, x10, x11, x30` | Worse than `fastcc10` (48B frame) |
+| `ghccc` 10-arg | 9 | 14 *(UNSOUND)* | 0 | `x20` + **160B** C boundary | **BROKEN for `call`/`ret`**: omits saving `x30` (LR) across `bl` |
+| `swiftcc` 9-arg hybrid (`swiftself cpu`, `mem`, `eax..ebp`, `si_di`) | 11 | 20 | 0 | `x30, x19` | Zero arg spills, but shifts `w0..w6 -> w1..w7` and blocks sibling tail-call |
+| `fastcc` 8-arg hybrid (`cpu, mem, eax..ebx, sp_bp, si_di -> %Regs8`) | 12 | 19 | 0 | `x30, x19` | Zero arg spills, tail-call `b` works, still shuffles `x2..x7 <-> x0..x7` |
+| `fastcc` 6-arg packed (`4×i64, cpu, mem -> %State6`) | 7 | 7 | 0 | `x30` only | Zero spills, zero `mov` shuffles, but packs/unpacks `eax..ebx` |
+| **`fastcc` Regs-First `%GuestState` (`eax..ebx, sp_bp, si_di, cpu, mem -> %GuestState`)** | **5** | **5** | **0** | **`x30` only** | **WINNER (`ADR-006`)**: 0 arg spills, 0 `x19`/`x20` spills, 0 `mov` shuffles, native `bl`/tail `b` |
+
+Winner Cortex-A35 assembly:
+```asm
+leaf_regsfirst_8:
+    ldr w8, [x7, w5, uxtw]
+    mov x9, #17179869184
+    add x5, x5, x9
+    add w0, w8, w0
+    ret
+
+caller_regsfirst_8:
+    str x30, [sp, #-16]!
+    bl  .Lleaf_regsfirst_8$local
+    add w0, w0, #1
+    ldr x30, [sp], #16
+    b   .Lleaf_regsfirst_8$local
+```
+
+### `M1` End-to-End ThinLTO Build, Differential Tests & Cortex-A35 Codegen Verification (`2026-12-22`, `sims-arm64`)
+- **Workspace Quality:** `cargo clippy --workspace --all-targets -- -D warnings` = **`0` warnings**; `cargo test --workspace` = **`292` passed, `0` failed** (`sims-compiler`: `12`, `sims-host`: `32`, `sims-runtime`: `229 + 19`).
+- **IR & ThinLTO Verification:** Every emitted `.ll` shard & `guest_trampoline.ll` passed `llvm-as-16` + `opt-16 -passes=verify`, compiled and linked across 2 shards via `ninja` (`clang-16 -O2 -mcpu=cortex-a35 -march=armv8-a -mno-outline-atomics -flto=thin` + `ld.lld-16 -Wl,--version-script=sims_guest.ver`).
+- **End-to-End `dlopen` Differential Suite (`ALL_M1_DIFF_TESTS_OK`):**
+  1. Loop ALU + native flags (`xor`/`add`/`dec`/`jnz`/`ret` sum `1..=10` = `55`)
+  2. Direct `call` + `push`/`mov`/`lea`/`leave`/`ret 4` (`(10 + 7*4 + 3) + 1 = 42`, `ebp`/`esp` preserved)
+  3. Partial 8-bit `al`/`ah` preservation (`0x1234CDAB`) + zero-count `shl eax, cl` preserving `CF=1`
+  4. x87 FPU pipeline (`fld f32(1.5)` + `fadd f64(2.25)` -> `3.75` > `3.0` -> `fcomp` + `fnstsw ax` + `sahf` + `ja`)
+  5. Static IAT import (`idx=7`) + indirect `call edx` via `GuestCpu::icache` (`fn_sum(142) = 10153`)
+- **RK3326 Cortex-A35 Binary Gates (`libsims_guest.so`):**
+  - Strictly **5** dynamic exports (`sims_guest_abi_version`, `sims_guest_info`, `sims_guest_init`, `sims_guest_run`, `sims_guest_run_at`)
+  - **`0` LSE instructions** (`llvm-objdump-16 -d`)
+  - **`GLIBC <= 2.36`** (`objdump -T`)
+- **Cortex-A35 `-O3` Codegen Highlights (`m1_cortex_a35_codegen_inspection`):**
+  - `fn_00401000` (x86 `sum 1..=ECX` loop): LLVM 16 SCEV closed the entire x86 loop to an $O(1)$ `umull`+`csel` sequence with **0 branches** and **0 `cpu->regs[]` touches** (`x6` unused).
+  - `fn_00401100` (`push ebp; mov ebp, esp; mov eax, [ebp+8]; lea eax, [eax+ecx*4+3]; leave; ret 4`): compiled to **10 ARM64 instructions** (`add w8, w8, w1, lsl #2; add w0, w8, #3; ret`) with zero host stack frame.
+  - `fn_00401200` -> `fn_00401100` direct `call fastcc %GuestState`: **inlined across functions** (`add w0, w8, #32`, zero `bl`, zero host stack frame, zero `cpu->regs[]` traffic).

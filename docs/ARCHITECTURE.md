@@ -21,25 +21,27 @@ This new backend keeps the proven frontend (`x86` decoder + `frontend` PE/CFG/EH
 - `sims_guest_run`
 - `sims_guest_run_at`
 
-### Internal Calling Convention (Register-Pinned — `M1` Assembly Shootout Required)
-Every recompiled guest function passes and returns the hot guest state **by value in ARM64 hardware registers** rather than spilling through `GuestCpu`:
+### Internal Calling Convention (Locked by `M1` Shootout — `ADR-006`)
+Every recompiled guest function passes and returns the hot guest state **by value in ARM64 hardware registers `x0..x7`** with **zero stack spills and zero call-site register shuffles**:
 
 ```llvm
-%Regs = type { i32, i32, i32, i32, i32, i32, i32, i32 } ; eax, ecx, edx, ebx, esp, ebp, esi, edi
+; w0=eax, w1=ecx, w2=edx, w3=ebx, x4=esp|(ebp<<32), x5=esi|(edi<<32), x6=%cpu, x7=%mem
+%GuestState = type { i32, i32, i32, i32, i64, i64, ptr, ptr }
 
-define internal fastcc %Regs @fn_00401000(
-    ptr noalias %cpu,
-    ptr noalias %mem,
+define dso_local fastcc %GuestState @fn_00401000(
     i32 %eax, i32 %ecx, i32 %edx, i32 %ebx,
-    i32 %esp, i32 %ebp, i32 %esi, i32 %edi
+    i64 %sp_bp, i64 %si_di,
+    ptr noalias %cpu, ptr noalias %mem
 )
 ```
 
-> **`M1` Prerequisite Shootout:** Because `%cpu`, `%mem`, and `eax..edi` total **10 hot values** while standard AArch64 `x0..x7` holds 8, run a 30-second assembly shootout on `sims-arm64` (`clang -O3 -S -mcpu=cortex-a35 -march=armv8-a`) comparing **`fastcc`** vs **`ghccc`** (`12+` pinned AArch64 regs, zero callee-save prologue/epilogue) vs **`preserve_most`** before writing any instruction lowerers. Inspect the emitted ARM64 `.s` to pick the convention with **zero stack spills** on calls/returns, and record the winner in `docs/DECISIONS.md` and `docs/FINDINGS.md`.
-
-- On AArch64, LLVM's `fastcc` keeps the hot GPRs in `w0..w7` / `x0..x7` across both calls and returns — **zero `cpu->regs[]` memory traffic on internal calls**.
-- Direct calls emit a single LLVM `call fastcc %Regs @fn_XXXXXXXX(...)` (compiling to one ARM64 `bl` instruction, or fully inlined across shards under ThinLTO!).
-- Only external boundaries (Win32 IAT calls, traps, mid-function warm-boot resume, or indirect dispatch misses) materialize/reload `GuestCpu`.
+- **Why this layout won the `M1` Cortex-A35 shootout (`ADR-006`):**
+  - All 10 hot values (`eax..edi`, `%cpu`, `%mem`) fit inside AArch64's 8 argument/return registers (`x0..x7`) — **0 stack argument spills** (`fastcc10` and `preserve_mostcc` spilled `esi`/`edi` to stack on every call; `ghccc` corrupted `x30` LR across `bl`).
+  - Input and output register assignments are **1:1 identical** (`x0..x7` -> `x0..x7`), eliminating register-to-register `mov` storms at call sites.
+  - Returning `%cpu` (`x6`) and `%mem` (`x7`) in `%GuestState` eliminates `x19`/`x20` callee-save spills in callers; a 2-call caller compiles to just `str x30; bl; add; ldr x30; b` (5 instructions total).
+  - The 4 hottest x86 GPRs (`eax`, `ecx`, `edx`, `ebx`) plus `esp`/`esi` (low 32 bits of `x4`/`x5`) incur zero unpack cost; LLVM folds `ebp`/`edi` updates directly into 64-bit register ops.
+- Direct calls emit a single LLVM `call fastcc %GuestState @fn_XXXXXXXX(...)` (compiling to one ARM64 `bl`, sibling tail-call `b`, or full cross-shard inlining under ThinLTO).
+- Only external boundaries (Win32 IAT calls, traps, mid-function warm-boot resume, or indirect dispatch misses) materialize/reload `GuestCpu` via `guest_trampoline.ll`.
 
 ### Native Flags & SSA Memory
 - x86 arithmetic and comparisons lower directly to SSA LLVM values and overflow intrinsics (`@llvm.uadd.with.overflow.i32`, `@llvm.ssub.with.overflow.i32`, `icmp`) so LLVM lowers them directly to ARM64 `adds` / `subs` / `cmp` + `b.cond` / `csel` without software EFLAGS bit-packing.
