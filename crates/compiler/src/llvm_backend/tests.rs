@@ -90,6 +90,7 @@ pub(super) fn run_llvm_diff_cases(
         shard_count: 2,
         target_arch: TargetArch::HostNative,
         enable_thin_lto: true,
+        pgo_generate: false,
         pgo_profile_path: None,
         checked_memory,
         sync_flags_at_boundary: true,
@@ -143,7 +144,7 @@ int main(int argc, char **argv) {
     void *h = dlopen(argv[1], RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
     int32_t (*init_fn)(const GuestHostCallbacks *) = dlsym(h, "sims_guest_init");
-    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run");
+    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run_at");
     if (!init_fn || !run_fn) return 4;
     GuestHostCallbacks cb = {
         .abi_version = 1u,
@@ -411,14 +412,16 @@ static uint32_t g_last_import = 0xFFFFFFFFu;
 static uint32_t g_last_trap_code = 0;
 static uint32_t g_last_trap_va = 0;
 
-static void on_import(void *ctx, GuestCpu *cpu, uint8_t *mem, uint32_t idx) {
+static void on_import(void *ctx, GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
     (void)ctx;
-    g_last_import = idx;
-    /* Simulate stdcall(arg0): pop ret_va + 1 arg, return arg0 + 100 in EAX */
+    g_last_import = api_va;
+    /* Simulate stdcall(arg0): pop ret_va + 1 arg, return arg0 + 100 in EAX, set ACTUAL_RETURN */
     uint32_t esp = cpu->regs[4];
-    uint32_t arg0 = 0;
+    uint32_t ret_va = 0, arg0 = 0;
+    memcpy(&ret_va, mem + esp, 4);
     memcpy(&arg0, mem + esp + 4, 4);
     cpu->regs[0] = arg0 + 100u;
+    cpu->regs[14] = ret_va;
     cpu->regs[4] = esp + 8u;
 }
 
@@ -534,13 +537,14 @@ fn m1_emit_and_verify_differential_and_cortex_a35_gates() {
     ]);
 
     let mut iat_by_va = HashMap::new();
-    iat_by_va.insert(0x0040_2000, 7u32);
+    iat_by_va.insert(0x0040_2000, abi::API_BASE + 7u32 * 4);
 
     // Emit across 2 shards with ThinLTO enabled to exercise cross-shard fastcc calls + ThinLTO!
     let config = LlvmBackendConfig {
         shard_count: 2,
         target_arch: TargetArch::Aarch64CortexA35,
         enable_thin_lto: true,
+        pgo_generate: false,
         pgo_profile_path: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
@@ -569,7 +573,7 @@ int main(int argc, char **argv) {{
     uint32_t (*abi_ver)(void) = dlsym(h, "sims_guest_abi_version");
     const GuestModuleInfo *(*info_fn)(void) = dlsym(h, "sims_guest_info");
     int32_t (*init_fn)(const GuestHostCallbacks *) = dlsym(h, "sims_guest_init");
-    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run");
+    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run_at");
     if (!abi_ver || !info_fn || !init_fn || !run_fn) {{ fprintf(stderr, "missing sym\n"); return 4; }}
     if (abi_ver() != 1u) {{ fprintf(stderr, "bad abi %u\n", abi_ver()); return 5; }}
 
@@ -638,13 +642,13 @@ int main(int argc, char **argv) {{
         return 14;
     }}
 
-    /* Test 5: static IAT (idx 7: 42+100=142) + indirect call fn_sum(142) == 10153 */
+    /* Test 5: static IAT (API_BASE + 7*4: 42+100=142) + indirect call fn_sum(142) == 10153 */
     memset(&cpu, 0, sizeof(cpu));
     cpu.host = &cb; cpu.mem_size = 0x01000000u;
     cpu.regs[4] = 0x00E00000u;
     cpu.regs[2] = 0x00401000u; /* EDX = fn_sum */
     run_fn(&cpu, mem, 0x00401500u);
-    if (g_last_import != 7u || cpu.regs[0] != 10153u || cpu.abort_flag != 0u) {{
+    if (g_last_import != (0x00800000u + 7u * 4u) || cpu.regs[0] != 10153u || cpu.abort_flag != 0u) {{
         fprintf(stderr, "T5 FAIL iat=%u eax=%u abort=%u trap=(%u,0x%x)\n",
                 g_last_import, cpu.regs[0], cpu.abort_flag, g_last_trap_code, g_last_trap_va);
         return 15;
@@ -772,6 +776,7 @@ fn m1_cortex_a35_codegen_inspection() {
         shard_count: 1,
         target_arch: TargetArch::Aarch64CortexA35,
         enable_thin_lto: false,
+        pgo_generate: false,
         pgo_profile_path: None,
         checked_memory: false,
         sync_flags_at_boundary: false,
@@ -812,6 +817,158 @@ fn m1_cortex_a35_codegen_inspection() {
     // Verify fn_00401000 never spills to cpu->regs (x6 is untouched in fn_sum!)
     assert!(asm.contains("fn_00401000:"));
     assert!(asm.contains("fn_00401200:"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m2_seh_unwind_and_warmboot_resume() {
+    if !has_tool("clang-16") || !has_tool("ninja") || !has_tool("llvm-as-16") {
+        return;
+    }
+
+    // fn_outer (0x00401000): push 0x11; call fn_inner(0x00401100); mov eax, 0xDEAD; add esp, 4; ret
+    //   6A 11                push 0x11          @ 401000 (2)
+    //   E8 F9 00 00 00       call 0x00401100    @ 401002 (5) -> next=401007, rel=0xF9
+    //   B8 AD DE 00 00       mov eax, 0xDEAD    @ 401007 (5)
+    //   83 C4 04             add esp, 4         @ 40100C (3)
+    //   C3                   ret                @ 40100F (1)
+    let fn_outer: &[u8] = &[
+        0x6A, 0x11, 0xE8, 0xF9, 0x00, 0x00, 0x00, 0xB8, 0xAD, 0xDE, 0x00, 0x00, 0x83, 0xC4, 0x04,
+        0xC3,
+    ];
+    // fn_inner (0x00401100): call dword ptr [0x00402000]; mov eax, 0xBEEF; ret
+    //   FF 15 00 20 40 00    call [0x00402000]  @ 401100 (6) -> ret_va=401106
+    //   B8 EF BE 00 00       mov eax, 0xBEEF    @ 401106 (5)
+    //   C3                   ret                @ 40110B (1)
+    let fn_inner: &[u8] = &[
+        0xFF, 0x15, 0x00, 0x20, 0x40, 0x00, 0xB8, 0xEF, 0xBE, 0x00, 0x00, 0xC3,
+    ];
+    // fn_resumable (0x00401200): mov eax, 100; call [0x00402004]; add eax, 23; ret
+    //   B8 64 00 00 00       mov eax, 100       @ 401200 (5)
+    //   FF 15 04 20 40 00    call [0x00402004]  @ 401205 (6) -> ret_va=0x0040120B
+    //   83 C0 17             add eax, 23        @ 40120B (3)
+    //   C3                   ret                @ 40120E (1)
+    let fn_resumable: &[u8] = &[
+        0xB8, 0x64, 0x00, 0x00, 0x00, 0xFF, 0x15, 0x04, 0x20, 0x40, 0x00, 0x83, 0xC0, 0x17, 0xC3,
+    ];
+    // fn_winmain (0x00401300): mov eax, [esp+4]; mov ecx, [esp+12]; mov edx, [esp+16]; ret 16
+    let fn_winmain: &[u8] = &[
+        0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]  (hInstance = 0x00400000)
+        0x8B, 0x4C, 0x24, 0x0C, // mov ecx, [esp+12] (lpCmdLine = COMMAND_LINE_ADDR)
+        0x8B, 0x54, 0x24, 0x10, // mov edx, [esp+16] (nShowCmd = 10)
+        0xC2, 0x10, 0x00, // ret 16
+    ];
+
+    let (_, funcs) = decode_synthetic(&[
+        (0x0040_1000, fn_outer),
+        (0x0040_1100, fn_inner),
+        (0x0040_1200, fn_resumable),
+        (0x0040_1300, fn_winmain),
+    ]);
+
+    let mut iat_by_va = HashMap::new();
+    iat_by_va.insert(0x0040_2000, abi::API_BASE);
+    iat_by_va.insert(0x0040_2004, abi::API_BASE + 4);
+
+    let config = LlvmBackendConfig {
+        shard_count: 2,
+        target_arch: TargetArch::HostNative,
+        enable_thin_lto: true,
+        pgo_generate: false,
+        pgo_profile_path: None,
+        checked_memory: false,
+        sync_flags_at_boundary: false,
+    };
+
+    let project = emit_from_discovered(
+        0x0040_1300,
+        &funcs,
+        &iat_by_va,
+        2,
+        "{}",
+        vec![],
+        &config,
+    )
+    .expect("emit");
+
+    let dir = temp_test_dir("seh_resume");
+    let driver = format!(
+        r#"{DRIVER_HEADER}
+static void on_seh_import(void *ctx, GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {{
+    (void)ctx; (void)mem;
+    if (api_va == 0x00800000u) {{
+        /* Simulate RtlUnwind / SEH non-local unwind past fn_inner and fn_outer */
+        cpu->regs[0] = 0x77777777u;
+        cpu->regs[14] = 0xFFFFFFFEu; /* ACTUAL_RETURN_UNWIND */
+        cpu->regs[4] += 16u;
+        return;
+    }}
+    on_trap(ctx, cpu, 6u, api_va);
+}}
+
+int main(int argc, char **argv) {{
+    if (argc < 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) return 3;
+    int32_t (*init_fn)(const GuestHostCallbacks *) = dlsym(h, "sims_guest_init");
+    void (*run_fn)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run");
+    void (*run_at)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run_at");
+    if (!init_fn || !run_fn || !run_at) return 4;
+
+    GuestHostCallbacks cb = {{ .abi_version = 1u, .dispatch_import = on_seh_import, .trap = on_trap }};
+    if (init_fn(&cb) != 0) return 5;
+    uint8_t *mem = calloc(1, 0x01000000u);
+    GuestCpu cpu;
+
+    /* 1. SEH unwind propagates cleanly out of nested direct + IAT calls without running post-call code */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.regs[4] = 0x00E00000u;
+    run_at(&cpu, mem, 0x00401000u);
+    if (cpu.regs[0] != 0x77777777u || cpu.regs[14] != 0xFFFFFFFEu || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "SEH FAIL eax=0x%x ret=0x%x ab=%u\n", cpu.regs[0], cpu.regs[14], cpu.abort_flag);
+        return 10;
+    }}
+
+    /* 2. Mid-function warm-boot resume at 0x0040120B (post-call add eax, 23; ret) */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.regs[0] = 500u;
+    cpu.regs[4] = 0x00E00000u;
+    cpu.regs[13] = 0xFFFFFFFFu; /* SIMS_RESUME_RESOLVE_VA */
+    uint32_t caller_ret = 0x00409999u;
+    memcpy(mem + 0x00E00000u, &caller_ret, 4);
+    run_at(&cpu, mem, 0x0040120Bu);
+    if (cpu.regs[0] != 523u || cpu.regs[13] != 0u || cpu.regs[14] != 0x00409999u || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "RESUME FAIL eax=%u r13=0x%x r14=0x%x ab=%u\n",
+                cpu.regs[0], cpu.regs[13], cpu.regs[14], cpu.abort_flag);
+        return 11;
+    }}
+
+    /* 3. sims_guest_run pushes 5 WinMain stack arguments */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.regs[4] = 0x00E00000u;
+    run_fn(&cpu, mem, 0x00401300u);
+    if (cpu.regs[0] != 0x00400000u || cpu.regs[1] != 0x00D00000u || cpu.regs[2] != 10u || cpu.regs[4] != 0x00E00000u) {{
+        fprintf(stderr, "WINMAIN FAIL eax=0x%x ecx=0x%x edx=%u esp=0x%x\n",
+                cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[4]);
+        return 12;
+    }}
+
+    free(mem);
+    dlclose(h);
+    printf("SEH_RESUME_WINMAIN_OK\n");
+    return 0;
+}}
+"#
+    );
+
+    let stdout = build_and_run_c_harness(&dir, &project, &driver);
+    assert!(
+        stdout.contains("SEH_RESUME_WINMAIN_OK"),
+        "unexpected stdout: {stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -85,3 +85,21 @@ caller_regsfirst_8:
   - `fn_00401000` (x86 `sum 1..=ECX` loop): LLVM 16 SCEV closed the entire x86 loop to an $O(1)$ `umull`+`csel` sequence with **0 branches** and **0 `cpu->regs[]` touches** (`x6` unused).
   - `fn_00401100` (`push ebp; mov ebp, esp; mov eax, [ebp+8]; lea eax, [eax+ecx*4+3]; leave; ret 4`): compiled to **10 ARM64 instructions** (`add w8, w8, w1, lsl #2; add w0, w8, #3; ret`) with zero host stack frame.
   - `fn_00401200` -> `fn_00401100` direct `call fastcc %GuestState`: **inlined across functions** (`add w0, w8, #32`, zero `bl`, zero host stack frame, zero `cpu->regs[]` traffic).
+
+### `M2` Full ISA/x87 Lowering, SEH/Resume & 25,617-Function `Sims.exe` ThinLTO Build (`2026-12-22`, `sims-arm64`)
+- **Differential & Unit Verification:**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **`0` warnings**.
+  - `cargo test -p sims-compiler`: **`23` passed, `0` failed** (`4.41 s`), covering **`209`** core x86-32 ISA cases (`diff_tests_core.rs`), **`202`** x87 FPU cases (`diff_tests_x87.rs`), Cortex-A35 ThinLTO binary gates, and `m2_seh_unwind_and_warmboot_resume` (nested SEH unwind via `ACTUAL_RETURN_UNWIND`, `SIMS_RESUME_RESOLVE_VA` mid-function resume, and `sims_guest_run` 5-dword WinMain stack setup).
+  - Pre-merge Lead audit caught & fixed 2 subtle issues before first ARM64 run: `RCR` count-1 `OF` using `MSB(res)` instead of `new_cf` (`lower_bits_strings.rs`), and `cpuid_leaf1` `ECX`/`EDX` mock expectation swap (`diff_tests_core.rs`).
+- **Full `Sims.exe` + `gimex.dll` + `ijl10.dll` (`25,617` Functions) Size Optimization Progression:**
+  - *Important LLVM 16 `.ll` discovery:* passing `-Os` on the `clang-16` CLI does **not** attach `optsize`/`minsize` attributes when compiling textual `.ll` inputs; functions must carry `minsize optsize` explicitly in `.ll` (for non-PGO builds) so LLVM suppresses cold unrolling/inlining and enables the ARM64 machine outliner.
+  - | Iteration | IR+C Size | Ninja ThinLTO Time | `.text` Size | Notes |
+    | --- | :---: | :---: | :---: | --- |
+    | Initial `-O2`, per-call unwind/trap blocks | `1,163.10 MiB` | `381 s` | `35.94 MiB` | Exceeded 25.00 MiB cap |
+    | Shared per-function `%fn_unwind_exit` + CLI `-Os` | `935.86 MiB` | `321 s` | `30.34 MiB` | `-5.60 MiB` from deduplicating ~150k call unwind blocks |
+    | **Shared `%fn_unwind_exit` + `.ll` `minsize optsize` + `-Wl,--icf=safe`** | **`936.25 MiB`** (`6.76 s` emit) | **`296 s`** | **`20.54 MiB`** (`21,538,404 B`) | **PASS (`4.46 MiB` headroom for `M4` PGO hot-path inlining!)** |
+- **Full `libsims_guest.so` RK3326 Binary Gates (ALL PASSED):**
+  - `.text`: **`20.54 MiB`** (`<= 25.00 MiB`)
+  - Dynamic exports: strictly **`5`** (`sims_guest_abi_version`, `sims_guest_info`, `sims_guest_init`, `sims_guest_run`, `sims_guest_run_at`)
+  - ARMv8.1+ LSE instructions: **`0`** (`llvm-objdump-16 -d`)
+  - Max GLIBC symbol version: **`GLIBC_2.29`** (`<= 2.36`)

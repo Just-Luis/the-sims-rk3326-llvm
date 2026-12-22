@@ -85,10 +85,11 @@ pub fn emit_version_script() -> String {
 }
 
 /// Emit `guest_rt.c`: 5-symbol `libsims_guest.so` C ABI entrypoints, sorted function table,
-/// `icache` indirect dispatch, and hidden runtime callbacks matching `guest_abi.rs`.
+/// warm-boot mid-function resume table, `icache` indirect dispatch, and hidden runtime callbacks.
 pub fn emit_guest_rt_c(
     entry_va: u32,
     sorted_func_vas: &[u32],
+    sorted_resume_entries: &[(u32, u32)],
     iat_count: u32,
     metadata_json: &str,
 ) -> String {
@@ -219,6 +220,26 @@ pub fn emit_guest_rt_c(
         sorted_func_vas.len()
     );
 
+    // Sorted warm-boot mid-function resume table: ret_va -> (func_idx << 16) | resume_id
+    s.push_str("typedef struct { uint32_t ret_va; uint32_t func_idx_and_resume; } GuestResumeEntry;\n");
+    s.push_str("static const GuestResumeEntry g_resume_entries[] = {\n");
+    for chunk in sorted_resume_entries.chunks(4) {
+        s.push_str("    ");
+        for &(ret_va, packed) in chunk {
+            let _ = write!(s, "{{ 0x{ret_va:08x}u, 0x{packed:08x}u }}, ");
+        }
+        s.push('\n');
+    }
+    if sorted_resume_entries.is_empty() {
+        s.push_str("    { 0u, 0u }\n");
+    }
+    s.push_str("};\n");
+    let _ = writeln!(
+        s,
+        "static const uint32_t g_resume_count = {}u;\n",
+        sorted_resume_entries.len()
+    );
+
     // Escaped metadata JSON string literal
     s.push_str("static const char g_metadata_json[] = \"");
     for b in metadata_json.bytes() {
@@ -276,346 +297,373 @@ pub fn emit_guest_rt_c(
     let _ = writeln!(
         s,
         "SIMS_HIDDEN void rt_trap(GuestCpu *cpu, uint32_t code, uint32_t va) {{\n\
-             cpu->regs[{}] = va;\n\
-             cpu->abort_flag = 1u;\n\
-             const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
-             if (cb && cb->trap) {{\n\
-                 cb->trap(cb->host_ctx, cpu, code, va);\n\
-             }}\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_dispatch_import(GuestCpu *cpu, uint8_t *mem, uint32_t iat_index) {{\n\
-             const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
-             if (cb && cb->dispatch_import) {{\n\
-                 cb->dispatch_import(cb->host_ctx, cpu, mem, iat_index);\n\
-             }} else {{\n\
-                 rt_trap(cpu, {}u, 0x{:08x}u + iat_index * 4u);\n\
-             }}\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_cpu_helper(GuestCpu *cpu, uint8_t *mem, uint32_t helper_id) {{\n\
-             if (helper_id >= 1u && helper_id <= 8u) {{\n\
-                 uint32_t s0 = cpu->regs[9] & 7u;\n\
-                 uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
-                 double x = cpu->fp_regs[s0];\n\
-                 double y = cpu->fp_regs[s1];\n\
-                 cpu->fpu_dirty = 1u;\n\
-                 switch (helper_id) {{\n\
-                 case 1u:\n\
-                     cpu->fp_regs[s1] = atan2(y, x);\n\
-                     cpu->regs[9] = s1;\n\
-                     return;\n\
-                 case 2u: {{\n\
-                     cpu->fp_regs[s0] = tan(x);\n\
-                     uint32_t np = (cpu->regs[9] + 7u) & 7u;\n\
-                     cpu->regs[9] = np;\n\
-                     cpu->fp_regs[np] = 1.0;\n\
-                     return;\n\
-                 }}\n\
-                 case 3u:\n\
-                     cpu->fp_regs[s1] = y * log2(x);\n\
-                     cpu->regs[9] = s1;\n\
-                     return;\n\
-                 case 4u:\n\
-                     cpu->fp_regs[s0] = expm1(x * 0.693147180559945309417232121458176568);\n\
-                     return;\n\
-                 case 5u:\n\
-                     cpu->fp_regs[s1] = y * log1p(x) * 1.44269504088896340735992468100189214;\n\
-                     cpu->regs[9] = s1;\n\
-                     return;\n\
-                 case 6u:\n\
-                     cpu->fp_regs[s0] = sin(x);\n\
-                     return;\n\
-                 case 7u:\n\
-                     cpu->fp_regs[s0] = cos(x);\n\
-                     return;\n\
-                 case 8u: {{\n\
-                     cpu->fp_regs[s0] = sin(x);\n\
-                     uint32_t np = (cpu->regs[9] + 7u) & 7u;\n\
-                     cpu->regs[9] = np;\n\
-                     cpu->fp_regs[np] = cos(x);\n\
-                     return;\n\
-                 }}\n\
-                 }}\n\
-             }}\n\
-             const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
-             if (cb && cb->cpu_helper) {{\n\
-                 cb->cpu_helper(cb->host_ctx, cpu, mem, helper_id);\n\
-                 return;\n\
-             }}\n\
-             if (helper_id == 10u) {{\n\
-                 uint32_t leaf = cpu->regs[0];\n\
-                 if (leaf == 0u) {{\n\
-                     cpu->regs[0] = 1u;\n\
-                     cpu->regs[3] = 0x68747541u; /* Auth */\n\
-                     cpu->regs[2] = 0x69746e65u; /* enti */\n\
-                     cpu->regs[1] = 0x444d4163u; /* cAMD */\n\
-                 }} else if (leaf == 1u) {{\n\
-                     cpu->regs[0] = 0x633u;\n\
-                     cpu->regs[3] = 0u;\n\
-                     cpu->regs[1] = 0u;\n\
-                     cpu->regs[2] = (1u << 0) | (1u << 4);\n\
-                 }} else {{\n\
-                     cpu->regs[0] = 0u;\n\
-                     cpu->regs[1] = 0u;\n\
-                     cpu->regs[2] = 0u;\n\
-                     cpu->regs[3] = 0u;\n\
-                 }}\n\
-                 return;\n\
-             }}\n\
-             rt_trap(cpu, {}u, helper_id);\n\
-         }}\n\n\
-         static inline int rt_mem_ok(GuestCpu *cpu, uint32_t addr, uint32_t size) {{\n\
-             if (cpu->mem_size != 0ull && ((uint64_t)addr + (uint64_t)size > cpu->mem_size)) {{\n\
-                 rt_trap(cpu, {}u, addr);\n\
-                 return 0;\n\
-             }}\n\
-             return 1;\n\
-         }}\n\n\
-         static inline uint32_t rt_fpu_sw_val(const GuestCpu *cpu) {{\n\
-             return (cpu->regs[10] & 0xc7ffu) | ((cpu->regs[9] & 7u) << 11);\n\
-         }}\n\n\
-         SIMS_HIDDEN double rt_round_ctrl(double v, uint32_t fp_control) {{\n\
-             switch (fp_control & 0x0c00u) {{\n\
-             case 0x0400u: return floor(v);\n\
-             case 0x0800u: return ceil(v);\n\
-             case 0x0c00u: return trunc(v);\n\
-             default:      return rint(v);\n\
-             }}\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fist_store16(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 2u)) return;\n\
-             double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
-             int16_t out;\n\
-             if (r >= -32768.0 && r < 32768.0) {{\n\
-                 out = (int16_t)r;\n\
-             }} else {{\n\
-                 cpu->regs[10] |= 1u;\n\
-                 out = INT16_MIN;\n\
-             }}\n\
-             memcpy(mem + (uintptr_t)addr, &out, 2);\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fist_store32(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 4u)) return;\n\
-             double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
-             int32_t out;\n\
-             if (r >= -2147483648.0 && r < 2147483648.0) {{\n\
-                 out = (int32_t)r;\n\
-             }} else {{\n\
-                 cpu->regs[10] |= 1u;\n\
-                 out = INT32_MIN;\n\
-             }}\n\
-             memcpy(mem + (uintptr_t)addr, &out, 4);\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fist_store64(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 8u)) return;\n\
-             double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
-             int64_t out;\n\
-             if (r >= -9223372036854775808.0 && r < 9223372036854775808.0) {{\n\
-                 out = (int64_t)r;\n\
-             }} else {{\n\
-                 cpu->regs[10] |= 1u;\n\
-                 out = INT64_MIN;\n\
-             }}\n\
-             memcpy(mem + (uintptr_t)addr, &out, 8);\n\
-         }}\n\n\
-         static uint64_t rt_round_u64_shift(uint64_t full, uint32_t shift) {{\n\
-             uint64_t q = full >> shift;\n\
-             uint64_t mask = (1ULL << shift) - 1ULL;\n\
-             uint64_t rem = full & mask;\n\
-             uint64_t half = 1ULL << (shift - 1u);\n\
-             if (rem > half || (rem == half && (q & 1ULL))) q += 1ULL;\n\
-             return q;\n\
-         }}\n\n\
-         SIMS_HIDDEN double rt_m80_load(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 10u)) return 0.0;\n\
-             uint64_t full = 0ULL;\n\
-             uint16_t top16 = 0u;\n\
-             memcpy(&full, mem + (uintptr_t)addr, 8);\n\
-             memcpy(&top16, mem + (uintptr_t)(addr + 8u), 2);\n\
-             uint32_t exp = (uint32_t)(top16 & 0x7fffu);\n\
-             uint64_t sign = (uint64_t)(top16 >> 15) << 63;\n\
-             uint64_t mag;\n\
-             if (exp == 0u) {{\n\
-                 mag = 0ULL;\n\
-             }} else if (exp == 0x7fffu) {{\n\
-                 mag = (full == (1ULL << 63)) ? 0x7ff0000000000000ULL : 0x7ff8000000000000ULL;\n\
-             }} else if ((full >> 63) == 0ULL) {{\n\
-                 mag = 0x7ff8000000000000ULL;\n\
-             }} else if (exp >= 17407u) {{\n\
-                 mag = 0x7ff0000000000000ULL;\n\
-             }} else if (exp >= 15361u) {{\n\
-                 mag = ((uint64_t)(exp - 15361u) << 52) + rt_round_u64_shift(full, 11u);\n\
-             }} else if (exp >= 15309u) {{\n\
-                 mag = rt_round_u64_shift(full, 15372u - exp);\n\
-             }} else if (exp == 15308u) {{\n\
-                 mag = (full > (1ULL << 63)) ? 1ULL : 0ULL;\n\
-             }} else {{\n\
-                 mag = 0ULL;\n\
-             }}\n\
-             uint64_t bits = mag | sign;\n\
-             double out = 0.0;\n\
-             memcpy(&out, &bits, 8);\n\
-             return out;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_m80_store(GuestCpu *cpu, uint8_t *mem, uint32_t addr, double v) {{\n\
-             if (!rt_mem_ok(cpu, addr, 10u)) return;\n\
-             uint64_t bits = 0ULL;\n\
-             memcpy(&bits, &v, 8);\n\
-             uint32_t exp11 = (uint32_t)((bits >> 52) & 0x7ffu);\n\
-             uint64_t frac = bits & 0x000fffffffffffffULL;\n\
-             uint32_t clz = (frac == 0ULL) ? 64u : (uint32_t)__builtin_clzll(frac);\n\
-             uint64_t mantissa;\n\
-             uint64_t exp15;\n\
-             if (exp11 == 0u) {{\n\
-                 mantissa = (frac == 0ULL) ? 0ULL : (frac << clz);\n\
-                 exp15 = (frac == 0ULL) ? 0ULL : (uint64_t)(15372u - clz);\n\
-             }} else {{\n\
-                 mantissa = (frac << 11) | (1ULL << 63);\n\
-                 exp15 = (exp11 == 0x7ffu) ? 0x7fffULL : (uint64_t)(exp11 + 15360u);\n\
-             }}\n\
-             uint16_t top = (uint16_t)(exp15 | (((bits >> 63) & 1ULL) << 15));\n\
-             memcpy(mem + (uintptr_t)addr, &mantissa, 8);\n\
-             memcpy(mem + (uintptr_t)(addr + 8u), &top, 2);\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fnsave(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 108u)) return;\n\
-             uint16_t cw = (uint16_t)cpu->fp_control;\n\
-             uint16_t sw = (uint16_t)rt_fpu_sw_val(cpu);\n\
-             uint16_t tag = 0xffffu;\n\
-             uint32_t zero = 0u;\n\
-             memcpy(mem + (uintptr_t)addr, &cw, 2);\n\
-             memcpy(mem + (uintptr_t)(addr + 4u), &sw, 2);\n\
-             memcpy(mem + (uintptr_t)(addr + 8u), &tag, 2);\n\
-             for (uint32_t off = 12u; off < 28u; off += 4u) {{\n\
-                 memcpy(mem + (uintptr_t)(addr + off), &zero, 4);\n\
-             }}\n\
-             for (uint32_t j = 0u; j < 8u; j++) {{\n\
-                 uint32_t slot = (cpu->regs[9] + ((8u - j) & 7u)) & 7u;\n\
-                 rt_m80_store(cpu, mem, addr + 28u + 10u * j, cpu->fp_regs[slot]);\n\
-             }}\n\
-             cpu->regs[9] = 0u;\n\
-             cpu->regs[10] = 0u;\n\
-             cpu->fp_control = 0x{:04x}u;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_frstor(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 108u)) return;\n\
-             uint16_t cw = 0u, sw = 0u;\n\
-             memcpy(&cw, mem + (uintptr_t)addr, 2);\n\
-             memcpy(&sw, mem + (uintptr_t)(addr + 4u), 2);\n\
-             cpu->fp_control = (uint32_t)cw;\n\
-             cpu->regs[10] = (uint32_t)sw & 0xc7ffu;\n\
-             cpu->regs[9] = ((uint32_t)sw >> 11) & 7u;\n\
-             for (uint32_t j = 0u; j < 8u; j++) {{\n\
-                 uint32_t slot = (cpu->regs[9] + ((8u - j) & 7u)) & 7u;\n\
-                 cpu->fp_regs[slot] = rt_m80_load(cpu, mem, addr + 28u + 10u * j);\n\
-             }}\n\
-             cpu->fpu_dirty = 1u;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fnstenv(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 28u)) return;\n\
-             uint16_t cw = (uint16_t)cpu->fp_control;\n\
-             uint16_t sw = (uint16_t)rt_fpu_sw_val(cpu);\n\
-             memcpy(mem + (uintptr_t)addr, &cw, 2);\n\
-             memcpy(mem + (uintptr_t)(addr + 4u), &sw, 2);\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fldenv(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
-             if (!rt_mem_ok(cpu, addr, 28u)) return;\n\
-             uint16_t cw = 0u, sw = 0u;\n\
-             memcpy(&cw, mem + (uintptr_t)addr, 2);\n\
-             memcpy(&sw, mem + (uintptr_t)(addr + 4u), 2);\n\
-             cpu->fp_control = (uint32_t)cw;\n\
-             cpu->regs[10] = (uint32_t)sw & 0xc7ffu;\n\
-             cpu->regs[9] = ((uint32_t)sw >> 11) & 7u;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fxam(GuestCpu *cpu) {{\n\
-             double v = cpu->fp_regs[cpu->regs[9] & 7u];\n\
-             uint64_t bits = 0ULL;\n\
-             memcpy(&bits, &v, 8);\n\
-             cpu->regs[10] &= ~0x4700u;\n\
-             cpu->regs[10] |= (uint32_t)((bits >> 54) & 0x0200ULL);\n\
-             if ((bits & 0x7fffffffffffffffULL) == 0ULL) {{\n\
-                 cpu->regs[10] |= 0x4000u;\n\
-             }} else if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {{\n\
-                 if ((bits & 0x000fffffffffffffULL) == 0ULL) cpu->regs[10] |= 0x0500u;\n\
-                 else cpu->regs[10] |= 0x0100u;\n\
-             }} else {{\n\
-                 cpu->regs[10] |= 0x0400u;\n\
-             }}\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fprem(GuestCpu *cpu, int32_t nearest) {{\n\
-             uint32_t s0 = cpu->regs[9] & 7u;\n\
-             uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
-             double st0 = cpu->fp_regs[s0];\n\
-             double st1 = cpu->fp_regs[s1];\n\
-             double safe_div = (st1 == 0.0) ? 1.0 : st1;\n\
-             double ratio = st0 / safe_div;\n\
-             double q = nearest ? rint(ratio) : trunc(ratio);\n\
-             double r = st0 - st1 * q;\n\
-             int big = (ratio >= 9.223372036854776e18);\n\
-             cpu->regs[10] = big ? 0x0400u : 0u;\n\
-             cpu->fp_regs[s0] = big ? st0 : r;\n\
-             cpu->fpu_dirty = 1u;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_fscale(GuestCpu *cpu) {{\n\
-             uint32_t s0 = cpu->regs[9] & 7u;\n\
-             uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
-             double st0 = cpu->fp_regs[s0];\n\
-             double st1 = cpu->fp_regs[s1];\n\
-             cpu->fpu_dirty = 1u;\n\
-             if (isnan(st0) || isnan(st1)) {{\n\
-                 uint64_t nan_bits = 0x7ff8000000000000ULL;\n\
-                 double nanv = 0.0;\n\
-                 memcpy(&nanv, &nan_bits, 8);\n\
-                 cpu->fp_regs[s0] = nanv;\n\
-                 return;\n\
-             }}\n\
-             double clamped = st1 > 2100.0 ? 2100.0 : (st1 < -2100.0 ? -2100.0 : st1);\n\
-             int64_t k = (int64_t)clamped;\n\
-             uint64_t bits = 0ULL;\n\
-             memcpy(&bits, &st0, 8);\n\
-             uint64_t sign = bits & 0x8000000000000000ULL;\n\
-             int64_t new_exp = (int64_t)((bits >> 52) & 0x7ffu) + k;\n\
-             uint64_t res;\n\
-             if (new_exp >= 0x7ff) res = 0x7ff0000000000000ULL | sign;\n\
-             else if (new_exp <= 0) res = sign;\n\
-             else res = (bits & 0x800fffffffffffffULL) | ((uint64_t)new_exp << 52);\n\
-             double out = 0.0;\n\
-             memcpy(&out, &res, 8);\n\
-             cpu->fp_regs[s0] = out;\n\
-         }}\n\n\
-         SIMS_HIDDEN void rt_call_indirect(GuestCpu *cpu, uint8_t *mem, uint32_t target_va) {{\n\
-             if (target_va >= 0x{:08x}u && target_va < 0x{:08x}u) {{\n\
-                 uint32_t iat_idx = (target_va - 0x{:08x}u) >> 2;\n\
-                 rt_dispatch_import(cpu, mem, iat_idx);\n\
-                 return;\n\
-             }}\n\
-             uint32_t slot = ((target_va >> 2) ^ (target_va >> 12)) & 1023u;\n\
-             void *fn = NULL;\n\
-             if (cpu->icache[slot].va == target_va && cpu->icache[slot].fn_ptr != NULL) {{\n\
-                 fn = cpu->icache[slot].fn_ptr;\n\
-             }} else {{\n\
-                 fn = lookup_func_va(target_va);\n\
-                 if (fn != NULL) {{\n\
-                     cpu->icache[slot].va = target_va;\n\
-                     cpu->icache[slot].fn_ptr = fn;\n\
-                 }}\n\
-             }}\n\
-             if (fn == NULL) {{\n\
-                 cpu->regs[{}] = target_va;\n\
-                 rt_trap(cpu, {}u, target_va);\n\
-                 return;\n\
-             }}\n\
-             sims_enter_guest_fastcc(cpu, mem, fn);\n\
-         }}\n",
+              cpu->regs[{}] = va;\n\
+              cpu->regs[{}] = 0x{:08x}u;\n\
+              cpu->abort_flag = 1u;\n\
+              const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
+              if (cb && cb->trap) {{\n\
+                  cb->trap(cb->host_ctx, cpu, code, va);\n\
+              }}\n\
+          }}\n\n\
+          static void rt_checkpoint_slow(GuestCpu *cpu, uint8_t *mem, uint32_t guest_va) {{\n\
+              cpu->checkpoint_budget = 4096;\n\
+              cpu->regs[{}] = guest_va;\n\
+              const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
+              if (cb && cb->checkpoint) {{\n\
+                  cb->checkpoint(cb->host_ctx, cpu, mem, guest_va);\n\
+              }}\n\
+              if (cpu->abort_flag != 0u) {{\n\
+                  cpu->regs[{}] = 0x{:08x}u;\n\
+              }}\n\
+          }}\n\n\
+          SIMS_HIDDEN void rt_dispatch_import(GuestCpu *cpu, uint8_t *mem, uint32_t api_va, uint32_t call_va) {{\n\
+              cpu->regs[{}] = call_va;\n\
+              cpu->regs[{}] = api_va;\n\
+              const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
+              if (cb && cb->dispatch_import) {{\n\
+                  cb->dispatch_import(cb->host_ctx, cpu, mem, api_va);\n\
+                  if (cpu->abort_flag == 0u && --cpu->checkpoint_budget <= 0) {{\n\
+                      rt_checkpoint_slow(cpu, mem, call_va);\n\
+                  }}\n\
+              }} else {{\n\
+                  rt_trap(cpu, {}u, api_va);\n\
+              }}\n\
+          }}\n\n\
+          SIMS_HIDDEN void rt_cpu_helper(GuestCpu *cpu, uint8_t *mem, uint32_t helper_id) {{",
         abi::TRAP_VA,
+        abi::ACTUAL_RETURN,
+        abi::ACTUAL_RETURN_UNWIND,
+        abi::TRAP_VA,
+        abi::ACTUAL_RETURN,
+        abi::ACTUAL_RETURN_UNWIND,
+        abi::TRAP_VA,
+        abi::CALL_TARGET,
         abi::TRAP_UNRESOLVED_CALL,
-        abi::API_BASE,
+    );
+
+    let _ = writeln!(
+        s,
+        "     if (helper_id >= 1u && helper_id <= 8u) {{\n\
+              uint32_t s0 = cpu->regs[9] & 7u;\n\
+              uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
+              double x = cpu->fp_regs[s0];\n\
+              double y = cpu->fp_regs[s1];\n\
+              cpu->fpu_dirty = 1u;\n\
+              switch (helper_id) {{\n\
+              case 1u:\n\
+                  cpu->fp_regs[s1] = atan2(y, x);\n\
+                  cpu->regs[9] = s1;\n\
+                  return;\n\
+              case 2u: {{\n\
+                  cpu->fp_regs[s0] = tan(x);\n\
+                  uint32_t np = (cpu->regs[9] + 7u) & 7u;\n\
+                  cpu->regs[9] = np;\n\
+                  cpu->fp_regs[np] = 1.0;\n\
+                  return;\n\
+              }}\n\
+              case 3u:\n\
+                  cpu->fp_regs[s1] = y * log2(x);\n\
+                  cpu->regs[9] = s1;\n\
+                  return;\n\
+              case 4u:\n\
+                  cpu->fp_regs[s0] = expm1(x * 0.693147180559945309417232121458176568);\n\
+                  return;\n\
+              case 5u:\n\
+                  cpu->fp_regs[s1] = y * log1p(x) * 1.44269504088896340735992468100189214;\n\
+                  cpu->regs[9] = s1;\n\
+                  return;\n\
+              case 6u:\n\
+                  cpu->fp_regs[s0] = sin(x);\n\
+                  return;\n\
+              case 7u:\n\
+                  cpu->fp_regs[s0] = cos(x);\n\
+                  return;\n\
+              case 8u: {{\n\
+                  cpu->fp_regs[s0] = sin(x);\n\
+                  uint32_t np = (cpu->regs[9] + 7u) & 7u;\n\
+                  cpu->regs[9] = np;\n\
+                  cpu->fp_regs[np] = cos(x);\n\
+                  return;\n\
+              }}\n\
+              }}\n\
+          }}\n\
+          const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
+          if (cb && cb->cpu_helper) {{\n\
+              cb->cpu_helper(cb->host_ctx, cpu, mem, helper_id);\n\
+              return;\n\
+          }}\n\
+          if (helper_id == 10u) {{\n\
+              uint32_t leaf = cpu->regs[0];\n\
+              if (leaf == 0u) {{\n\
+                  cpu->regs[0] = 1u;\n\
+                  cpu->regs[3] = 0x68747541u; /* Auth */\n\
+                  cpu->regs[2] = 0x69746e65u; /* enti */\n\
+                  cpu->regs[1] = 0x444d4163u; /* cAMD */\n\
+              }} else if (leaf == 1u) {{\n\
+                  cpu->regs[0] = 0x633u;\n\
+                  cpu->regs[3] = 0u;\n\
+                  cpu->regs[1] = 0u;\n\
+                  cpu->regs[2] = (1u << 0) | (1u << 4);\n\
+              }} else {{\n\
+                  cpu->regs[0] = 0u;\n\
+                  cpu->regs[1] = 0u;\n\
+                  cpu->regs[2] = 0u;\n\
+                  cpu->regs[3] = 0u;\n\
+              }}\n\
+              return;\n\
+          }}\n\
+          rt_trap(cpu, {}u, helper_id);\n\
+      }}\n\n\
+      static inline int rt_mem_ok(GuestCpu *cpu, uint32_t addr, uint32_t size) {{\n\
+          if (cpu->mem_size != 0ull && ((uint64_t)addr + (uint64_t)size > cpu->mem_size)) {{\n\
+              rt_trap(cpu, {}u, addr);\n\
+              return 0;\n\
+          }}\n\
+          return 1;\n\
+      }}\n\n\
+      static inline uint32_t rt_fpu_sw_val(const GuestCpu *cpu) {{\n\
+          return (cpu->regs[10] & 0xc7ffu) | ((cpu->regs[9] & 7u) << 11);\n\
+      }}\n\n\
+      SIMS_HIDDEN double rt_round_ctrl(double v, uint32_t fp_control) {{\n\
+          switch (fp_control & 0x0c00u) {{\n\
+          case 0x0400u: return floor(v);\n\
+          case 0x0800u: return ceil(v);\n\
+          case 0x0c00u: return trunc(v);\n\
+          default:      return rint(v);\n\
+          }}\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fist_store16(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 2u)) return;\n\
+          double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
+          int16_t out;\n\
+          if (r >= -32768.0 && r < 32768.0) {{\n\
+              out = (int16_t)r;\n\
+          }} else {{\n\
+              cpu->regs[10] |= 1u;\n\
+              out = INT16_MIN;\n\
+          }}\n\
+          memcpy(mem + (uintptr_t)addr, &out, 2);\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fist_store32(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 4u)) return;\n\
+          double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
+          int32_t out;\n\
+          if (r >= -2147483648.0 && r < 2147483648.0) {{\n\
+              out = (int32_t)r;\n\
+          }} else {{\n\
+              cpu->regs[10] |= 1u;\n\
+              out = INT32_MIN;\n\
+          }}\n\
+          memcpy(mem + (uintptr_t)addr, &out, 4);\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fist_store64(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 8u)) return;\n\
+          double r = rt_round_ctrl(cpu->fp_regs[cpu->regs[9] & 7u], cpu->fp_control);\n\
+          int64_t out;\n\
+          if (r >= -9223372036854775808.0 && r < 9223372036854775808.0) {{\n\
+              out = (int64_t)r;\n\
+          }} else {{\n\
+              cpu->regs[10] |= 1u;\n\
+              out = INT64_MIN;\n\
+          }}\n\
+          memcpy(mem + (uintptr_t)addr, &out, 8);\n\
+      }}\n\n\
+      static uint64_t rt_round_u64_shift(uint64_t full, uint32_t shift) {{\n\
+          uint64_t q = full >> shift;\n\
+          uint64_t mask = (1ULL << shift) - 1ULL;\n\
+          uint64_t rem = full & mask;\n\
+          uint64_t half = 1ULL << (shift - 1u);\n\
+          if (rem > half || (rem == half && (q & 1ULL))) q += 1ULL;\n\
+          return q;\n\
+      }}\n\n\
+      SIMS_HIDDEN double rt_m80_load(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 10u)) return 0.0;\n\
+          uint64_t full = 0ULL;\n\
+          uint16_t top16 = 0u;\n\
+          memcpy(&full, mem + (uintptr_t)addr, 8);\n\
+          memcpy(&top16, mem + (uintptr_t)(addr + 8u), 2);\n\
+          uint32_t exp = (uint32_t)(top16 & 0x7fffu);\n\
+          uint64_t sign = (uint64_t)(top16 >> 15) << 63;\n\
+          uint64_t mag;\n\
+          if (exp == 0u) {{\n\
+              mag = 0ULL;\n\
+          }} else if (exp == 0x7fffu) {{\n\
+              mag = (full == (1ULL << 63)) ? 0x7ff0000000000000ULL : 0x7ff8000000000000ULL;\n\
+          }} else if ((full >> 63) == 0ULL) {{\n\
+              mag = 0x7ff8000000000000ULL;\n\
+          }} else if (exp >= 17407u) {{\n\
+              mag = 0x7ff0000000000000ULL;\n\
+          }} else if (exp >= 15361u) {{\n\
+              mag = ((uint64_t)(exp - 15361u) << 52) + rt_round_u64_shift(full, 11u);\n\
+          }} else if (exp >= 15309u) {{\n\
+              mag = rt_round_u64_shift(full, 15372u - exp);\n\
+          }} else if (exp == 15308u) {{\n\
+              mag = (full > (1ULL << 63)) ? 1ULL : 0ULL;\n\
+          }} else {{\n\
+              mag = 0ULL;\n\
+          }}\n\
+          uint64_t bits = mag | sign;\n\
+          double out = 0.0;\n\
+          memcpy(&out, &bits, 8);\n\
+          return out;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_m80_store(GuestCpu *cpu, uint8_t *mem, uint32_t addr, double v) {{\n\
+          if (!rt_mem_ok(cpu, addr, 10u)) return;\n\
+          uint64_t bits = 0ULL;\n\
+          memcpy(&bits, &v, 8);\n\
+          uint32_t exp11 = (uint32_t)((bits >> 52) & 0x7ffu);\n\
+          uint64_t frac = bits & 0x000fffffffffffffULL;\n\
+          uint32_t clz = (frac == 0ULL) ? 64u : (uint32_t)__builtin_clzll(frac);\n\
+          uint64_t mantissa;\n\
+          uint64_t exp15;\n\
+          if (exp11 == 0u) {{\n\
+              mantissa = (frac == 0ULL) ? 0ULL : (frac << clz);\n\
+              exp15 = (frac == 0ULL) ? 0ULL : (uint64_t)(15372u - clz);\n\
+          }} else {{\n\
+              mantissa = (frac << 11) | (1ULL << 63);\n\
+              exp15 = (exp11 == 0x7ffu) ? 0x7fffULL : (uint64_t)(exp11 + 15360u);\n\
+          }}\n\
+          uint16_t top = (uint16_t)(exp15 | (((bits >> 63) & 1ULL) << 15));\n\
+          memcpy(mem + (uintptr_t)addr, &mantissa, 8);\n\
+          memcpy(mem + (uintptr_t)(addr + 8u), &top, 2);\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fnsave(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 108u)) return;\n\
+          uint16_t cw = (uint16_t)cpu->fp_control;\n\
+          uint16_t sw = (uint16_t)rt_fpu_sw_val(cpu);\n\
+          uint16_t tag = 0xffffu;\n\
+          uint32_t zero = 0u;\n\
+          memcpy(mem + (uintptr_t)addr, &cw, 2);\n\
+          memcpy(mem + (uintptr_t)(addr + 4u), &sw, 2);\n\
+          memcpy(mem + (uintptr_t)(addr + 8u), &tag, 2);\n\
+          for (uint32_t off = 12u; off < 28u; off += 4u) {{\n\
+              memcpy(mem + (uintptr_t)(addr + off), &zero, 4);\n\
+          }}\n\
+          for (uint32_t j = 0u; j < 8u; j++) {{\n\
+              uint32_t slot = (cpu->regs[9] + ((8u - j) & 7u)) & 7u;\n\
+              rt_m80_store(cpu, mem, addr + 28u + 10u * j, cpu->fp_regs[slot]);\n\
+          }}\n\
+          cpu->regs[9] = 0u;\n\
+          cpu->regs[10] = 0u;\n\
+          cpu->fp_control = 0x{:04x}u;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_frstor(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 108u)) return;\n\
+          uint16_t cw = 0u, sw = 0u;\n\
+          memcpy(&cw, mem + (uintptr_t)addr, 2);\n\
+          memcpy(&sw, mem + (uintptr_t)(addr + 4u), 2);\n\
+          cpu->fp_control = (uint32_t)cw;\n\
+          cpu->regs[10] = (uint32_t)sw & 0xc7ffu;\n\
+          cpu->regs[9] = ((uint32_t)sw >> 11) & 7u;\n\
+          for (uint32_t j = 0u; j < 8u; j++) {{\n\
+              uint32_t slot = (cpu->regs[9] + ((8u - j) & 7u)) & 7u;\n\
+              cpu->fp_regs[slot] = rt_m80_load(cpu, mem, addr + 28u + 10u * j);\n\
+          }}\n\
+          cpu->fpu_dirty = 1u;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fnstenv(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 28u)) return;\n\
+          uint16_t cw = (uint16_t)cpu->fp_control;\n\
+          uint16_t sw = (uint16_t)rt_fpu_sw_val(cpu);\n\
+          memcpy(mem + (uintptr_t)addr, &cw, 2);\n\
+          memcpy(mem + (uintptr_t)(addr + 4u), &sw, 2);\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fldenv(GuestCpu *cpu, uint8_t *mem, uint32_t addr) {{\n\
+          if (!rt_mem_ok(cpu, addr, 28u)) return;\n\
+          uint16_t cw = 0u, sw = 0u;\n\
+          memcpy(&cw, mem + (uintptr_t)addr, 2);\n\
+          memcpy(&sw, mem + (uintptr_t)(addr + 4u), 2);\n\
+          cpu->fp_control = (uint32_t)cw;\n\
+          cpu->regs[10] = (uint32_t)sw & 0xc7ffu;\n\
+          cpu->regs[9] = ((uint32_t)sw >> 11) & 7u;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fxam(GuestCpu *cpu) {{\n\
+          double v = cpu->fp_regs[cpu->regs[9] & 7u];\n\
+          uint64_t bits = 0ULL;\n\
+          memcpy(&bits, &v, 8);\n\
+          cpu->regs[10] &= ~0x4700u;\n\
+          cpu->regs[10] |= (uint32_t)((bits >> 54) & 0x0200ULL);\n\
+          if ((bits & 0x7fffffffffffffffULL) == 0ULL) {{\n\
+              cpu->regs[10] |= 0x4000u;\n\
+          }} else if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {{\n\
+              if ((bits & 0x000fffffffffffffULL) == 0ULL) cpu->regs[10] |= 0x0500u;\n\
+              else cpu->regs[10] |= 0x0100u;\n\
+          }} else {{\n\
+              cpu->regs[10] |= 0x0400u;\n\
+          }}\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fprem(GuestCpu *cpu, int32_t nearest) {{\n\
+          uint32_t s0 = cpu->regs[9] & 7u;\n\
+          uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
+          double st0 = cpu->fp_regs[s0];\n\
+          double st1 = cpu->fp_regs[s1];\n\
+          double safe_div = (st1 == 0.0) ? 1.0 : st1;\n\
+          double ratio = st0 / safe_div;\n\
+          double q = nearest ? rint(ratio) : trunc(ratio);\n\
+          double r = st0 - st1 * q;\n\
+          int big = (ratio >= 9.223372036854776e18);\n\
+          cpu->regs[10] = big ? 0x0400u : 0u;\n\
+          cpu->fp_regs[s0] = big ? st0 : r;\n\
+          cpu->fpu_dirty = 1u;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_fscale(GuestCpu *cpu) {{\n\
+          uint32_t s0 = cpu->regs[9] & 7u;\n\
+          uint32_t s1 = (cpu->regs[9] + 1u) & 7u;\n\
+          double st0 = cpu->fp_regs[s0];\n\
+          double st1 = cpu->fp_regs[s1];\n\
+          cpu->fpu_dirty = 1u;\n\
+          if (isnan(st0) || isnan(st1)) {{\n\
+              uint64_t nan_bits = 0x7ff8000000000000ULL;\n\
+              double nanv = 0.0;\n\
+              memcpy(&nanv, &nan_bits, 8);\n\
+              cpu->fp_regs[s0] = nanv;\n\
+              return;\n\
+          }}\n\
+          double clamped = st1 > 2100.0 ? 2100.0 : (st1 < -2100.0 ? -2100.0 : st1);\n\
+          int64_t k = (int64_t)clamped;\n\
+          uint64_t bits = 0ULL;\n\
+          memcpy(&bits, &st0, 8);\n\
+          uint64_t sign = bits & 0x8000000000000000ULL;\n\
+          int64_t new_exp = (int64_t)((bits >> 52) & 0x7ffu) + k;\n\
+          uint64_t res;\n\
+          if (new_exp >= 0x7ff) res = 0x7ff0000000000000ULL | sign;\n\
+          else if (new_exp <= 0) res = sign;\n\
+          else res = (bits & 0x800fffffffffffffULL) | ((uint64_t)new_exp << 52);\n\
+          double out = 0.0;\n\
+          memcpy(&out, &res, 8);\n\
+          cpu->fp_regs[s0] = out;\n\
+      }}\n\n\
+      SIMS_HIDDEN void rt_call_indirect(GuestCpu *cpu, uint8_t *mem, uint32_t target_va, uint32_t call_va) {{\n\
+          cpu->regs[{}] = call_va;\n\
+          cpu->regs[{}] = target_va;\n\
+          if (target_va >= 0x{:08x}u && target_va < 0x{:08x}u) {{\n\
+              rt_dispatch_import(cpu, mem, target_va, call_va);\n\
+              return;\n\
+          }}\n\
+          uint32_t slot = ((target_va >> 2) ^ (target_va >> 12)) & 1023u;\n\
+          void *fn = NULL;\n\
+          if (cpu->icache[slot].va == target_va && cpu->icache[slot].fn_ptr != NULL) {{\n\
+              fn = cpu->icache[slot].fn_ptr;\n\
+          }} else {{\n\
+              fn = lookup_func_va(target_va);\n\
+              if (fn != NULL) {{\n\
+                  cpu->icache[slot].va = target_va;\n\
+                  cpu->icache[slot].fn_ptr = fn;\n\
+              }}\n\
+          }}\n\
+          if (fn == NULL) {{\n\
+              rt_trap(cpu, {}u, call_va);\n\
+              return;\n\
+          }}\n\
+          sims_enter_guest_fastcc(cpu, mem, fn);\n\
+      }}\n",
         abi::TRAP_UNKNOWN_HELPER,
         abi::TRAP_MEM_OOB,
         abi::CONTROL_WORD_INIT,
+        abi::TRAP_VA,
+        abi::CALL_TARGET,
         abi::API_BASE,
         abi::API_END,
-        abi::API_BASE,
-        abi::CALL_TARGET,
         abi::TRAP_UNRESOLVED_CALL,
     );
 
@@ -623,32 +671,69 @@ pub fn emit_guest_rt_c(
     let _ = writeln!(
         s,
         "SIMS_EXPORT uint32_t sims_guest_abi_version(void) {{\n\
-             return {}u;\n\
-         }}\n\n\
-         SIMS_EXPORT const GuestModuleInfo *sims_guest_info(void) {{\n\
-             return &g_module_info;\n\
-         }}\n\n\
-         SIMS_EXPORT int32_t sims_guest_init(const GuestHostCallbacks *callbacks) {{\n\
-             if (!callbacks || callbacks->abi_version != {}u) {{\n\
-                 return -1;\n\
-             }}\n\
-             g_host_callbacks = callbacks;\n\
-             fesetround(FE_TONEAREST);\n\
-             return 0;\n\
-         }}\n\n\
-         SIMS_EXPORT void sims_guest_run(GuestCpu *cpu, uint8_t *mem, uint32_t va) {{\n\
-             if (!cpu || !mem) return;\n\
-             cpu->regs[{}] = 0x{:08x}u;\n\
-             rt_call_indirect(cpu, mem, va);\n\
-         }}\n\n\
-         SIMS_EXPORT void sims_guest_run_at(GuestCpu *cpu, uint8_t *mem, uint32_t va) {{\n\
-             if (!cpu || !mem) return;\n\
-             rt_call_indirect(cpu, mem, va);\n\
-         }}\n",
+              return {}u;\n\
+          }}\n\n\
+          SIMS_EXPORT const GuestModuleInfo *sims_guest_info(void) {{\n\
+              return &g_module_info;\n\
+          }}\n\n\
+          SIMS_EXPORT int32_t sims_guest_init(const GuestHostCallbacks *callbacks) {{\n\
+              if (!callbacks || callbacks->abi_version != {}u) {{\n\
+                  return -1;\n\
+              }}\n\
+              g_host_callbacks = callbacks;\n\
+              fesetround(FE_TONEAREST);\n\
+              return 0;\n\
+          }}\n\n\
+          SIMS_EXPORT void sims_guest_run_at(GuestCpu *cpu, uint8_t *mem, uint32_t va) {{\n\
+              if (!cpu || !mem) return;\n\
+              if (!cpu->host) cpu->host = g_host_callbacks;\n\
+              if (cpu->checkpoint_budget <= 0) cpu->checkpoint_budget = 4096;\n\
+              if (cpu->regs[{}] == 0x{:08x}u) {{\n\
+                  cpu->regs[{}] = 0u;\n\
+                  uint32_t lo = 0u, hi = g_resume_count;\n\
+                  while (lo < hi) {{\n\
+                      uint32_t mid = lo + ((hi - lo) >> 1);\n\
+                      if (g_resume_entries[mid].ret_va < va) lo = mid + 1u;\n\
+                      else hi = mid;\n\
+                  }}\n\
+                  if (lo < g_resume_count && g_resume_entries[lo].ret_va == va) {{\n\
+                      uint32_t packed = g_resume_entries[lo].func_idx_and_resume;\n\
+                      uint32_t func_idx = packed >> 16;\n\
+                      uint32_t resume_id = packed & 0xffffu;\n\
+                      if (func_idx < g_func_count) {{\n\
+                          cpu->regs[{}] = resume_id;\n\
+                          sims_enter_guest_fastcc(cpu, mem, g_func_ptrs[func_idx]);\n\
+                          return;\n\
+                      }}\n\
+                  }}\n\
+              }}\n\
+              rt_call_indirect(cpu, mem, va, va);\n\
+          }}\n\n\
+          SIMS_EXPORT void sims_guest_run(GuestCpu *cpu, uint8_t *mem, uint32_t entry_va) {{\n\
+              if (!cpu || !mem) return;\n\
+              if (!cpu->host) cpu->host = g_host_callbacks;\n\
+              cpu->regs[{}] = 0u;\n\
+              cpu->regs[{}] = 0x{:08x}u;\n\
+              uint32_t sp = cpu->regs[4];\n\
+              const uint32_t args[5] = {{ 0u, 0x00400000u, 0u, 0x{:08x}u, 10u }};\n\
+              for (int i = 4; i >= 0; i--) {{\n\
+                  sp -= 4u;\n\
+                  if (!rt_mem_ok(cpu, sp, 4u)) return;\n\
+                  memcpy(mem + (uintptr_t)sp, &args[i], 4);\n\
+              }}\n\
+              cpu->regs[4] = sp;\n\
+              sims_guest_run_at(cpu, mem, entry_va);\n\
+          }}\n",
         abi::SIMS_GUEST_ABI_VERSION,
         abi::SIMS_GUEST_ABI_VERSION,
+        abi::RESUME_NEXT,
+        abi::SIMS_RESUME_RESOLVE_VA,
+        abi::RESUME_NEXT,
+        abi::RESUME_NEXT,
+        abi::RESUME_NEXT,
         abi::ACTUAL_RETURN,
         abi::ACTUAL_RETURN_NONE,
+        abi::COMMAND_LINE_ADDR,
     );
 
     s

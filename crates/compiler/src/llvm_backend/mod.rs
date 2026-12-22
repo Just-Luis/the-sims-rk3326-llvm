@@ -14,6 +14,9 @@ pub mod build;
 pub mod flags;
 pub mod ir;
 pub mod lower;
+pub mod lower_alu;
+pub mod lower_bits_strings;
+pub mod lower_fpu;
 pub mod runtime_bridge;
 
 use crate::frontend::{discover_program, DiscoveredFunctions, ModuleImage};
@@ -38,6 +41,7 @@ pub struct LlvmBackendConfig {
     pub shard_count: usize,
     pub target_arch: TargetArch,
     pub enable_thin_lto: bool,
+    pub pgo_generate: bool,
     pub pgo_profile_path: Option<String>,
     pub checked_memory: bool,
     /// When `true` (ISA differential test mode), unpack/pack `cpu->regs[FLAGS]` at function
@@ -51,6 +55,7 @@ impl Default for LlvmBackendConfig {
             shard_count: 32,
             target_arch: TargetArch::Aarch64CortexA35,
             enable_thin_lto: true,
+            pgo_generate: false,
             pgo_profile_path: None,
             checked_memory: false,
             sync_flags_at_boundary: false,
@@ -109,25 +114,44 @@ pub fn emit_llvm_project(
 
     let (funcs, diagnostics) = discover_program(image, base, entry_va, info, roots, &mod_images);
 
-    // Collect static IAT VA -> import index map across main executable + mapped DLLs
+    // Collect static Win32 IAT VA -> synthetic API VA (`API_BASE + idx * 4`) map across main exe
+    // and mapped DLLs. Slot indices MUST match `sims-host`'s `linker.rs::prepare_imports` order
+    // (every import consumes a slot index, while imports belonging to mapped guest DLLs like
+    // `gimex.dll` / `ijl10.dll` are omitted from `iat_by_va` so calls read their patched guest
+    // code VA from guest RAM at runtime).
+    let mapped_dlls: HashSet<String> = modules
+        .iter()
+        .filter_map(|(_, minfo)| minfo.name.as_ref().map(|n| n.to_ascii_lowercase()))
+        .collect();
     let mut iat_by_va: HashMap<u32, u32> = HashMap::new();
     let mut iat_idx: u32 = 0;
     for imp in &info.imports {
-        iat_by_va.insert(imp.iat_va, iat_idx);
+        if !mapped_dlls.contains(&imp.dll.to_ascii_lowercase()) {
+            iat_by_va.insert(imp.iat_va, abi::API_BASE + iat_idx * 4);
+        }
         iat_idx += 1;
     }
     for (mbase, minfo) in modules {
         for imp in &minfo.imports {
             let rebased_va = mbase.wrapping_add(imp.iat_va.wrapping_sub(minfo.image_base));
-            iat_by_va.insert(rebased_va, iat_idx);
+            if !mapped_dlls.contains(&imp.dll.to_ascii_lowercase()) {
+                iat_by_va.insert(rebased_va, abi::API_BASE + iat_idx * 4);
+            }
             iat_idx += 1;
         }
     }
 
+    let exe_meta = crate::ModuleMetadata::mapped(info.image_base, info);
+    let mod_metas: Vec<crate::ModuleMetadata> = modules
+        .iter()
+        .map(|(mbase, minfo)| crate::ModuleMetadata::mapped(*mbase, minfo))
+        .collect();
     let metadata_json = serde_json::json!({
         "entryVa": entry_va,
         "funcCount": funcs.len(),
         "iatCount": iat_idx,
+        "imports": exe_meta.imports,
+        "modules": mod_metas,
     })
     .to_string();
 
@@ -155,12 +179,18 @@ pub fn emit_from_discovered(
     let mut sorted_vas: Vec<u32> = funcs.keys().copied().collect();
     sorted_vas.sort_unstable();
     let known_funcs: HashSet<u32> = sorted_vas.iter().copied().collect();
+    let func_idx_by_va: HashMap<u32, u32> = sorted_vas
+        .iter()
+        .enumerate()
+        .map(|(i, &va)| (va, i as u32))
+        .collect();
 
     let shard_count = config.shard_count.max(1).min(sorted_vas.len().max(1));
     let mut files: Vec<(String, String)> = Vec::with_capacity(shard_count + 4);
     let mut shard_names: Vec<String> = Vec::with_capacity(shard_count);
+    let mut resume_entries: Vec<(u32, u32)> = Vec::new();
 
-    // Round-robin or contiguous sharding by sorted VA
+    // Contiguous sharding by sorted VA
     let per_shard = sorted_vas.len().div_ceil(shard_count);
     for (shard_idx, chunk) in sorted_vas.chunks(per_shard.max(1)).enumerate() {
         let mut ctx = lower::LowerCtx {
@@ -168,6 +198,7 @@ pub fn emit_from_discovered(
             iat_by_va,
             checked_memory: config.checked_memory,
             sync_flags_at_boundary: config.sync_flags_at_boundary,
+            minsize: config.pgo_profile_path.is_none() && !config.pgo_generate,
             external_calls: BTreeSet::new(),
         };
         let mut defined = BTreeSet::new();
@@ -175,9 +206,15 @@ pub fn emit_from_discovered(
 
         for &va in chunk {
             defined.insert(va);
+            let func_idx = func_idx_by_va[&va];
             let (blocks, block_index) = &funcs[&va];
-            let fn_ir = lower::lower_function(va, blocks, block_index, &mut ctx);
-            body.push_str(&fn_ir);
+            let lowered = lower::lower_function(va, blocks, block_index, &mut ctx);
+            body.push_str(&lowered.ir);
+            if func_idx <= u16::MAX as u32 {
+                for (ret_va, rid) in lowered.resume_points {
+                    resume_entries.push((ret_va, (func_idx << 16) | u32::from(rid)));
+                }
+            }
         }
 
         let header = ir::emit_shard_header(config.target_arch, &ctx.external_calls, &defined);
@@ -189,6 +226,9 @@ pub fn emit_from_discovered(
         shard_names.push(shard_name.clone());
         files.push((shard_name, full_ir));
     }
+
+    resume_entries.sort_unstable_by_key(|&(ret_va, _)| ret_va);
+    resume_entries.dedup_by_key(|entry| entry.0);
 
     if shard_names.is_empty() {
         let shard_name = "shard_00.ll".to_string();
@@ -203,7 +243,13 @@ pub fn emit_from_discovered(
     ));
     files.push((
         "guest_rt.c".to_string(),
-        runtime_bridge::emit_guest_rt_c(entry_va, &sorted_vas, iat_count, metadata_json),
+        runtime_bridge::emit_guest_rt_c(
+            entry_va,
+            &sorted_vas,
+            &resume_entries,
+            iat_count,
+            metadata_json,
+        ),
     ));
     files.push((
         "sims_guest.ver".to_string(),
@@ -221,5 +267,9 @@ pub fn emit_from_discovered(
     })
 }
 
+#[cfg(test)]
+mod diff_tests_x87;
+#[cfg(test)]
+mod diff_tests_core;
 #[cfg(test)]
 mod tests;

@@ -82,8 +82,8 @@ pub fn emit_shard_header(
 
     // Runtime bridge helpers defined in guest_rt.c (hidden visibility)
     s.push_str(
-        "declare hidden void @rt_dispatch_import(ptr, ptr, i32)\n\
-         declare hidden void @rt_call_indirect(ptr, ptr, i32)\n\
+        "declare hidden void @rt_dispatch_import(ptr, ptr, i32, i32)\n\
+         declare hidden void @rt_call_indirect(ptr, ptr, i32, i32)\n\
          declare hidden void @rt_trap(ptr, i32, i32)\n\
          declare hidden void @rt_cpu_helper(ptr, ptr, i32)\n\
          declare hidden double @rt_round_ctrl(double, i32)\n\
@@ -182,17 +182,29 @@ impl FnBuilder {
         self.terminated = false;
     }
 
-    /// Emit function signature, entry `alloca`s, register unpacking, and jump to entry block.
-    pub fn begin_function(&mut self, entry_va: u32, needs_df_from_cpu: bool) {
+    /// Emit function signature, entry `alloca`s, register unpacking, and default flags
+    /// WITHOUT the final entry-block terminator so the caller can emit either a direct
+    /// `br label %bb_...` (leaf) or a cold mid-function resume switch (functions with calls).
+    pub fn begin_function_entry(
+        &mut self,
+        entry_va: u32,
+        needs_df_from_cpu: bool,
+        has_entry_sp: bool,
+        minsize: bool,
+    ) {
+        let attrs = if minsize { " minsize optsize" } else { "" };
         let _ = writeln!(
             self.out,
-            "define dso_local hidden fastcc %GuestState @fn_{entry_va:08x}({}) {{",
+            "define dso_local hidden fastcc %GuestState @fn_{entry_va:08x}({}){attrs} {{",
             abi::GUEST_FN_PARAMS
         );
         self.label("entry");
         // GPR slots (promoted to hardware registers by LLVM SROA/mem2reg)
         for r in 0..8 {
             self.line(&format!("%reg.{r} = alloca i32, align 4"));
+        }
+        if has_entry_sp {
+            self.line("%entry_sp = alloca i32, align 4");
         }
         // Native SSA flag slots (dead flags eliminated completely by DCE)
         self.line("%fl.cf = alloca i1, align 1");
@@ -254,7 +266,11 @@ impl FnBuilder {
                 self.line("store i1 false, ptr %fl.df, align 1");
             }
         }
+    }
 
+    /// Emit function signature, entry `alloca`s, register unpacking, and jump to entry block.
+    pub fn begin_function(&mut self, entry_va: u32, needs_df_from_cpu: bool) {
+        self.begin_function_entry(entry_va, needs_df_from_cpu, false, false);
         self.line(&format!("br label %bb_{entry_va:08x}"));
         self.terminated = true;
     }

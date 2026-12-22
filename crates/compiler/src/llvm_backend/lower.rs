@@ -7,7 +7,7 @@
 //! - Flags: `Sahf`, `Lahf`, `Clc`, `Stc`, `Cmc`, `Cld`, `Std`
 //! - Control Flow: `Jcc`, `Jmp` (direct, switch jump table, tail-call), `Call` (direct native `bl`,
 //!   static IAT import, indirect dispatch), `Ret`
-//! - x87 FPU reference: `fld`, `fadd`/`faddp`, `fst`/`fstp`, `fcom`/`fcomp`/`fcompp`, `fnstsw ax`
+//! - x87 FPU: complete `lower_fpu.rs` (all `0xD8..=0xDF` memory & register forms)
 
 use crate::frontend::blocks::Block;
 use crate::llvm_backend::abi;
@@ -19,12 +19,31 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Context shared across functions emitted in a shard.
 pub struct LowerCtx<'a> {
     pub known_funcs: &'a HashSet<u32>,
-    /// Maps static IAT slot VA -> 0-based IAT import index (`dispatch_import` argument).
+    /// Maps static Win32 IAT slot VA -> synthetic `API_BASE + idx * 4` dispatch VA.
+    /// Imports belonging to mapped guest DLLs (`gimex.dll`, `ijl10.dll`) are intentionally omitted
+    /// so calls read the patched guest DLL code VA at runtime via `rt_call_indirect`.
     pub iat_by_va: &'a HashMap<u32, u32>,
     pub checked_memory: bool,
     pub sync_flags_at_boundary: bool,
+    /// Emit `minsize optsize` function attributes (used on non-PGO builds to keep `.text <= 25 MiB`).
+    pub minsize: bool,
     /// Collects all external `@fn_XXXXXXXX` symbols referenced in this shard.
     pub external_calls: BTreeSet<u32>,
+}
+
+/// Output of lowering one discovered guest function.
+pub struct LoweredFunction {
+    pub ir: String,
+    /// `(return_va, resume_id)` pairs for warm-boot mid-function resume dispatch.
+    pub resume_points: Vec<(u32, u16)>,
+}
+
+/// Check whether a function contains any `Call` instructions (needs SEH unwind & resume switch).
+fn function_has_calls(blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .flat_map(|b| &b.insns)
+        .any(|i| i.mnem == Mnem::Call)
 }
 
 /// Check whether a function touches the direction flag (`DF`).
@@ -51,9 +70,15 @@ pub fn lower_function(
     blocks: &[Block],
     block_index: &HashMap<u32, usize>,
     ctx: &mut LowerCtx<'_>,
-) -> String {
+) -> LoweredFunction {
+    let has_calls = function_has_calls(blocks);
     let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
-    b.begin_function(entry_va, function_uses_df(blocks));
+    b.begin_function_entry(entry_va, function_uses_df(blocks), has_calls, ctx.minsize);
+    let entry_split = b.out.len();
+    b.terminated = true;
+
+    let mut resume_points: Vec<(u32, u16)> = Vec::new();
+    let mut next_resume_id: u16 = 1;
 
     for block in blocks {
         b.label(&format!("bb_{:08x}", block.va));
@@ -61,7 +86,14 @@ pub fn lower_function(
             if b.terminated {
                 break;
             }
-            lower_insn(&mut b, insn, block_index, ctx);
+            lower_insn(
+                &mut b,
+                insn,
+                block_index,
+                ctx,
+                &mut resume_points,
+                &mut next_resume_id,
+            );
         }
         if !b.terminated {
             if let Some(&fallthrough) = block.succs.first() {
@@ -77,8 +109,73 @@ pub fn lower_function(
         }
     }
 
+    // Splice entry terminator (either straight jump for leaf functions, or cold resume switch)
+    let mut entry_tail = String::new();
+    if resume_points.is_empty() {
+        entry_tail.push_str(&format!("  br label %bb_{entry_va:08x}\n"));
+    } else {
+        let resume_off = abi::RESUME_NEXT as usize * 4;
+        entry_tail.push_str(&format!(
+            "  %res_ptr = getelementptr inbounds i8, ptr %cpu, i64 {resume_off}\n\
+             \x20 %res_id = load i32, ptr %res_ptr, align 4\n\
+             \x20 %is_res = icmp ne i32 %res_id, 0\n\
+             \x20 %esp_init = load i32, ptr %reg.4, align 4\n\
+             \x20 %esp_lim = select i1 %is_res, i32 -1, i32 %esp_init\n\
+             \x20 store i32 %esp_lim, ptr %entry_sp, align 4\n\
+             \x20 br i1 %is_res, label %resume_dispatch, label %bb_{entry_va:08x}\n\
+             resume_dispatch:\n\
+             \x20 store i32 0, ptr %res_ptr, align 4\n\
+             \x20 switch i32 %res_id, label %bb_{entry_va:08x} ["
+        ));
+        for &(_, rid) in &resume_points {
+            entry_tail.push_str(&format!(" i32 {rid}, label %resume_{rid}"));
+        }
+        entry_tail.push_str(" ]\n");
+
+        // Shared cold unwind / abort / fallthrough exit block (one per function, not per call site!)
+        b.label("fn_unwind_exit");
+        let ab_ptr = b.tmp();
+        let ab = b.tmp();
+        let is_ab = b.tmp();
+        let act_ret = b.load_cpu_reg(abi::ACTUAL_RETURN);
+        let no_ret = b.tmp();
+        let not_ab = b.tmp();
+        let is_fall = b.tmp();
+        let ft_lbl = b.lbl("fn_ft");
+        let ret_lbl = b.lbl("fn_unw_ret");
+        b.line(&format!(
+            "{ab_ptr} = getelementptr inbounds i8, ptr %cpu, i64 {}",
+            abi::CPU_OFF_ABORT_FLAG
+        ));
+        b.line(&format!("{ab} = load i32, ptr {ab_ptr}, align 4"));
+        b.line(&format!("{is_ab} = icmp ne i32 {ab}, 0"));
+        b.line(&format!(
+            "{no_ret} = icmp eq i32 {act_ret}, {}",
+            abi::ACTUAL_RETURN_NONE as i32
+        ));
+        b.line(&format!("{not_ab} = xor i1 {is_ab}, true"));
+        b.line(&format!("{is_fall} = and i1 {not_ab}, {no_ret}"));
+        b.line(&format!(
+            "br i1 {is_fall}, label %{ft_lbl}, label %{ret_lbl}"
+        ));
+        b.label(&ft_lbl);
+        b.spill_gprs_to_cpu();
+        b.line(&format!(
+            "call void @rt_trap(ptr %cpu, i32 {}, i32 {})",
+            abi::TRAP_CALL_FALLTHROUGH,
+            entry_va as i32
+        ));
+        b.line(&format!("br label %{ret_lbl}"));
+        b.label(&ret_lbl);
+        b.emit_ret_state();
+    }
+    b.out.insert_str(entry_split, &entry_tail);
+
     b.end_function();
-    b.out
+    LoweredFunction {
+        ir: b.out,
+        resume_points,
+    }
 }
 
 fn emit_trap(b: &mut FnBuilder, code: u32, va: u32) {
@@ -93,6 +190,8 @@ fn lower_insn(
     insn: &Insn,
     block_index: &HashMap<u32, usize>,
     ctx: &mut LowerCtx<'_>,
+    resume_points: &mut Vec<(u32, u16)>,
+    next_resume_id: &mut u16,
 ) {
     let va = insn.va;
     match insn.mnem {
@@ -259,10 +358,11 @@ fn lower_insn(
                 }
             } else {
                 // Indirect jump: static IAT thunk jump, switch jump table, or general indirect jump
-                if let Some(iat_idx) = static_iat_index(&insn.ops[0], ctx) {
+                if let Some(api_va) = static_iat_api_va(&insn.ops[0], ctx) {
                     b.spill_gprs_to_cpu();
                     b.line(&format!(
-                        "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {iat_idx})"
+                        "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                        api_va as i32, va as i32
                     ));
                     b.reload_gprs_from_cpu();
                     b.emit_ret_state();
@@ -280,25 +380,36 @@ fn lower_insn(
                         let mut seen = HashSet::new();
                         for case_va in valid_cases {
                             if seen.insert(case_va) {
-                                sw.push_str(&format!(" i32 {case_va}, label %bb_{case_va:08x}"));
+                                sw.push_str(&format!(
+                                    " i32 {}, label %bb_{case_va:08x}",
+                                    case_va as i32
+                                ));
                             }
                         }
                         sw.push_str(" ]");
                         b.line(&sw);
                         b.label(&def_lbl);
-                        emit_indirect_tail(b, &target);
+                        emit_indirect_tail(b, &target, va);
                     } else {
-                        emit_indirect_tail(b, &target);
+                        emit_indirect_tail(b, &target, va);
                     }
                 }
             }
             b.terminated = true;
         }
         Mnem::Call => {
-            let ret_va = insn.va + insn.size;
+            let ret_va = insn.va.wrapping_add(insn.size);
+            let rid = *next_resume_id;
+            *next_resume_id = next_resume_id.saturating_add(1);
+            if rid != 0 {
+                resume_points.push((ret_va, rid));
+            }
+            let none_i32 = abi::ACTUAL_RETURN_NONE as i32;
+
             if let Some(target) = insn.rel {
                 // Direct call -> native LLVM direct `call fastcc %GuestState @fn_XXXXXXXX` (single ARM64 `bl`)
-                b.push32(&format!("{ret_va}"), va);
+                b.push32(&format!("{}", ret_va as i32), va);
+                b.store_cpu_reg(abi::ACTUAL_RETURN, &format!("{none_i32}"));
                 if ctx.known_funcs.contains(&target) {
                     ctx.external_calls.insert(target);
                     let [eax, ecx, edx, ebx, sp_bp, si_di] = b.pack_call_args();
@@ -310,31 +421,38 @@ fn lower_insn(
                 } else {
                     b.spill_gprs_to_cpu();
                     b.line(&format!(
-                        "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target})"
+                        "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                        target as i32, va as i32
                     ));
                     b.reload_gprs_from_cpu();
                 }
-            } else if let Some(iat_idx) = static_iat_index(&insn.ops[0], ctx) {
-                // Static IAT Win32 API call: push ret_va, sync GuestCpu, invoke host dispatch_import
-                b.push32(&format!("{ret_va}"), va);
+            } else if let Some(api_va) = static_iat_api_va(&insn.ops[0], ctx) {
+                // Static Win32 IAT call: push ret_va, sync GuestCpu, invoke host dispatch_import
+                b.push32(&format!("{}", ret_va as i32), va);
+                b.store_cpu_reg(abi::ACTUAL_RETURN, &format!("{none_i32}"));
                 b.spill_gprs_to_cpu();
                 b.line(&format!(
-                    "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {iat_idx})"
+                    "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                    api_va as i32, va as i32
                 ));
                 b.reload_gprs_from_cpu();
             } else {
                 // Indirect call (`call r32` or `call [m32]`): evaluate target BEFORE pushing ret_va!
                 let target = b.read_operand(&insn.ops[0], 4, va);
-                b.push32(&format!("{ret_va}"), va);
+                b.push32(&format!("{}", ret_va as i32), va);
+                b.store_cpu_reg(abi::ACTUAL_RETURN, &format!("{none_i32}"));
                 b.spill_gprs_to_cpu();
                 b.line(&format!(
-                    "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target})"
+                    "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target}, i32 {})",
+                    va as i32
                 ));
                 b.reload_gprs_from_cpu();
             }
+            emit_post_call_check(b, va, ret_va, rid);
         }
         Mnem::Ret => {
-            let _ret_addr = b.pop32(va);
+            let ret_addr = b.pop32(va);
+            b.store_cpu_reg(abi::ACTUAL_RETURN, &ret_addr);
             if let Some(Operand::Imm(pop_bytes)) = insn.ops.first() {
                 if *pop_bytes != 0 {
                     let esp = b.load_reg32(abi::ESP);
@@ -347,22 +465,78 @@ fn lower_insn(
         }
 
         // --- x87 FPU M1 reference lowerer ---
-        Mnem::Fpu => lower_fpu_ref(b, insn),
+        Mnem::Fpu => crate::llvm_backend::lower_fpu::lower_fpu_insn(b, insn),
 
         // --- Explicit traps ---
         Mnem::Ud2 => emit_trap(b, abi::TRAP_UD2, va),
         Mnem::Int3 => emit_trap(b, abi::TRAP_INT3, va),
 
-        // --- Remaining M2 mnemonics (delegated to DeepSeek M2 batches) ---
-        _ => emit_trap(b, abi::TRAP_UNREACHABLE, va),
+        // --- Remaining M2 mnemonics (lower_alu + lower_bits_strings) ---
+        _ => {
+            if !crate::llvm_backend::lower_alu::lower_alu_data_insn(b, insn)
+                && !crate::llvm_backend::lower_bits_strings::lower_bits_strings_insn(
+                    b,
+                    insn,
+                    block_index,
+                )
+            {
+                emit_trap(b, abi::TRAP_UNREACHABLE, va);
+            }
+        }
     }
 }
 
-fn static_iat_index(op: &Operand, ctx: &LowerCtx<'_>) -> Option<u32> {
+/// Compact post-call SEH unwind & abort check branching to the shared `%fn_unwind_exit` block.
+fn emit_post_call_check(b: &mut FnBuilder, _call_va: u32, ret_va: u32, resume_id: u16) {
+    let ab_ptr = b.tmp();
+    let ab = b.tmp();
+    let act_ret = b.load_cpu_reg(abi::ACTUAL_RETURN);
+    let ret_diff = b.tmp();
+    let ab_or_ret = b.tmp();
+    let bad_ret = b.tmp();
+    b.line(&format!(
+        "{ab_ptr} = getelementptr inbounds i8, ptr %cpu, i64 {}",
+        abi::CPU_OFF_ABORT_FLAG
+    ));
+    b.line(&format!("{ab} = load i32, ptr {ab_ptr}, align 4"));
+    b.line(&format!("{ret_diff} = xor i32 {act_ret}, {}", ret_va as i32));
+    b.line(&format!("{ab_or_ret} = or i32 {ab}, {ret_diff}"));
+    b.line(&format!("{bad_ret} = icmp ne i32 {ab_or_ret}, 0"));
+
+    let cur_sp = b.load_reg32(abi::ESP);
+    let lim_sp = b.tmp();
+    let unw_sp = b.tmp();
+    let need_unwind = b.tmp();
+    b.line(&format!("{lim_sp} = load i32, ptr %entry_sp, align 4"));
+    b.line(&format!("{unw_sp} = icmp ugt i32 {cur_sp}, {lim_sp}"));
+    b.line(&format!("{need_unwind} = or i1 {bad_ret}, {unw_sp}"));
+
+    let ok_lbl = b.lbl("call_ok");
+    let res_lbl = if resume_id != 0 {
+        format!("resume_{resume_id}")
+    } else {
+        b.lbl("call_cont")
+    };
+
+    b.line(&format!(
+        "br i1 {need_unwind}, label %fn_unwind_exit, label %{ok_lbl}"
+    ));
+
+    b.label(&ok_lbl);
+    b.store_cpu_reg(
+        abi::ACTUAL_RETURN,
+        &format!("{}", abi::ACTUAL_RETURN_NONE as i32),
+    );
+    b.line(&format!("br label %{res_lbl}"));
+
+    b.label(&res_lbl);
+}
+
+fn static_iat_api_va(op: &Operand, ctx: &LowerCtx<'_>) -> Option<u32> {
     let Operand::Mem(m) = op else {
         return None;
     };
-    if m.base == -1 && m.index == -1 && !m.fs {
+    if m.base == -1 && m.index == -1 && !m.fs && m.size == 4 {
         ctx.iat_by_va.get(&(m.disp as u32)).copied()
     } else {
         None
@@ -380,236 +554,17 @@ fn emit_external_tail_jump(b: &mut FnBuilder, target: u32, va: u32, ctx: &mut Lo
         b.line(&format!("ret %GuestState {ret_state}"));
         b.terminated = true;
     } else {
-        let target_s = format!("{target}");
-        let _ = va;
-        emit_indirect_tail(b, &target_s);
+        let target_s = format!("{}", target as i32);
+        emit_indirect_tail(b, &target_s, va);
     }
 }
 
-fn emit_indirect_tail(b: &mut FnBuilder, target: &str) {
+fn emit_indirect_tail(b: &mut FnBuilder, target: &str, va: u32) {
     b.spill_gprs_to_cpu();
     b.line(&format!(
-        "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target})"
+        "call void @rt_call_indirect(ptr %cpu, ptr %mem, i32 {target}, i32 {})",
+        va as i32
     ));
     b.reload_gprs_from_cpu();
     b.emit_ret_state();
-}
-
-// --- x87 FPU M1 reference helpers (exact template for M2 Batch 3) ---
-
-fn fpu_slot(b: &mut FnBuilder, i: i32) -> String {
-    let top = b.load_cpu_reg(abi::FP_TOP);
-    if i == 0 {
-        let masked = b.tmp();
-        b.line(&format!("{masked} = and i32 {top}, 7"));
-        masked
-    } else {
-        let sum = b.tmp();
-        let masked = b.tmp();
-        b.line(&format!("{sum} = add i32 {top}, {i}"));
-        b.line(&format!("{masked} = and i32 {sum}, 7"));
-        masked
-    }
-}
-
-fn fpu_push(b: &mut FnBuilder, val_f64: &str) {
-    let top = b.load_cpu_reg(abi::FP_TOP);
-    let dec = b.tmp();
-    let next = b.tmp();
-    b.line(&format!("{dec} = sub i32 {top}, 1"));
-    b.line(&format!("{next} = and i32 {dec}, 7"));
-    b.store_cpu_reg(abi::FP_TOP, &next);
-    b.store_fp_reg(&next, val_f64);
-}
-
-fn fpu_pop(b: &mut FnBuilder) {
-    let top = b.load_cpu_reg(abi::FP_TOP);
-    let inc = b.tmp();
-    let next = b.tmp();
-    b.line(&format!("{inc} = add i32 {top}, 1"));
-    b.line(&format!("{next} = and i32 {inc}, 7"));
-    b.store_cpu_reg(abi::FP_TOP, &next);
-}
-
-fn fpu_compare(b: &mut FnBuilder, a: &str, rhs: &str) {
-    // x87 C3(bit 14), C2(bit 10), C0(bit 8):
-    //   a > rhs -> 0x0000
-    //   a < rhs -> 0x0100 (C0=1)
-    //   a == rhs -> 0x4000 (C3=1)
-    //   unordered -> 0x4500 (C3=1, C2=1, C0=1)
-    let is_unord = b.tmp();
-    let is_lt = b.tmp();
-    let is_eq = b.tmp();
-    let c_eq = b.tmp();
-    let c_lt = b.tmp();
-    let cc_bits = b.tmp();
-    b.line(&format!("{is_unord} = fcmp uno double {a}, {rhs}"));
-    b.line(&format!("{is_lt} = fcmp olt double {a}, {rhs}"));
-    b.line(&format!("{is_eq} = fcmp oeq double {a}, {rhs}"));
-    b.line(&format!("{c_eq} = select i1 {is_eq}, i32 16384, i32 0")); // 0x4000
-    b.line(&format!("{c_lt} = select i1 {is_lt}, i32 256, i32 {c_eq}")); // 0x0100
-    b.line(&format!(
-        "{cc_bits} = select i1 {is_unord}, i32 17664, i32 {c_lt}"
-    )); // 0x4500
-
-    let old_st = b.load_cpu_reg(abi::FP_STATUS);
-    let cleared = b.tmp();
-    let new_st = b.tmp();
-    b.line(&format!("{cleared} = and i32 {old_st}, -17665")); // ~0x4500
-    b.line(&format!("{new_st} = or i32 {cleared}, {cc_bits}"));
-    b.store_cpu_reg(abi::FP_STATUS, &new_st);
-}
-
-fn lower_fpu_ref(b: &mut FnBuilder, insn: &Insn) {
-    let Operand::Imm(raw) = insn.ops[0] else {
-        emit_trap(b, abi::TRAP_UNREACHABLE, insn.va);
-        return;
-    };
-    let esc = ((raw >> 8) & 0xff) as u8;
-    let modrm = (raw & 0xff) as u8;
-    let reg_field = (modrm >> 3) & 7;
-    let va = insn.va;
-
-    match &insn.ops[1] {
-        Operand::Mem(m) => {
-            let ea = b.emit_ea(m);
-            match (esc, reg_field) {
-                (0xD9, 0) => {
-                    // fld m32
-                    let v = b.load_mem_f32(&ea, va);
-                    fpu_push(b, &v);
-                }
-                (0xDD, 0) => {
-                    // fld m64
-                    let v = b.load_mem_f64(&ea, va);
-                    fpu_push(b, &v);
-                }
-                (0xD8, 0) => {
-                    // fadd m32
-                    let rhs = b.load_mem_f32(&ea, va);
-                    let s0 = fpu_slot(b, 0);
-                    let lhs = b.load_fp_reg(&s0);
-                    let sum = b.tmp();
-                    b.line(&format!("{sum} = fadd double {lhs}, {rhs}"));
-                    b.store_fp_reg(&s0, &sum);
-                }
-                (0xDC, 0) => {
-                    // fadd m64
-                    let rhs = b.load_mem_f64(&ea, va);
-                    let s0 = fpu_slot(b, 0);
-                    let lhs = b.load_fp_reg(&s0);
-                    let sum = b.tmp();
-                    b.line(&format!("{sum} = fadd double {lhs}, {rhs}"));
-                    b.store_fp_reg(&s0, &sum);
-                }
-                (0xD9, 2) | (0xD9, 3) => {
-                    // fst / fstp m32
-                    let s0 = fpu_slot(b, 0);
-                    let v = b.load_fp_reg(&s0);
-                    b.store_mem_f32(&ea, &v, va);
-                    if reg_field == 3 {
-                        fpu_pop(b);
-                    }
-                }
-                (0xDD, 2) | (0xDD, 3) => {
-                    // fst / fstp m64
-                    let s0 = fpu_slot(b, 0);
-                    let v = b.load_fp_reg(&s0);
-                    b.store_mem_f64(&ea, &v, va);
-                    if reg_field == 3 {
-                        fpu_pop(b);
-                    }
-                }
-                (0xD8, 2) | (0xD8, 3) => {
-                    // fcom / fcomp m32
-                    let rhs = b.load_mem_f32(&ea, va);
-                    let s0 = fpu_slot(b, 0);
-                    let lhs = b.load_fp_reg(&s0);
-                    fpu_compare(b, &lhs, &rhs);
-                    if reg_field == 3 {
-                        fpu_pop(b);
-                    }
-                }
-                (0xDC, 2) | (0xDC, 3) => {
-                    // fcom / fcomp m64
-                    let rhs = b.load_mem_f64(&ea, va);
-                    let s0 = fpu_slot(b, 0);
-                    let lhs = b.load_fp_reg(&s0);
-                    fpu_compare(b, &lhs, &rhs);
-                    if reg_field == 3 {
-                        fpu_pop(b);
-                    }
-                }
-                _ => emit_trap(b, abi::TRAP_UNREACHABLE, va),
-            }
-        }
-        Operand::St(i) => match (esc, modrm) {
-            (0xDF, 0xE0) => {
-                // fnstsw ax
-                let st = b.load_cpu_reg(abi::FP_STATUS);
-                let top = b.load_cpu_reg(abi::FP_TOP);
-                let cleared = b.tmp();
-                let top_sh = b.tmp();
-                let word32 = b.tmp();
-                let ax = b.tmp();
-                b.line(&format!("{cleared} = and i32 {st}, -14337")); // ~(7 << 11)
-                b.line(&format!("{top_sh} = shl i32 {top}, 11"));
-                b.line(&format!("{word32} = or i32 {cleared}, {top_sh}"));
-                b.line(&format!("{ax} = trunc i32 {word32} to i16"));
-                b.write_reg(abi::EAX, 2, &ax);
-            }
-            (0xD9, 0xC0..=0xC7) => {
-                // fld st(i)
-                let si = fpu_slot(b, *i);
-                let v = b.load_fp_reg(&si);
-                fpu_push(b, &v);
-            }
-            (0xD8, 0xC0..=0xC7) => {
-                // fadd st(0), st(i)
-                let s0 = fpu_slot(b, 0);
-                let si = fpu_slot(b, *i);
-                let lhs = b.load_fp_reg(&s0);
-                let rhs = b.load_fp_reg(&si);
-                let sum = b.tmp();
-                b.line(&format!("{sum} = fadd double {lhs}, {rhs}"));
-                b.store_fp_reg(&s0, &sum);
-            }
-            (0xDC, 0xC0..=0xC7) | (0xDE, 0xC0..=0xC7) => {
-                // fadd / faddp st(i), st(0)
-                let s0 = fpu_slot(b, 0);
-                let si = fpu_slot(b, *i);
-                let lhs = b.load_fp_reg(&si);
-                let rhs = b.load_fp_reg(&s0);
-                let sum = b.tmp();
-                b.line(&format!("{sum} = fadd double {lhs}, {rhs}"));
-                b.store_fp_reg(&si, &sum);
-                if esc == 0xDE {
-                    fpu_pop(b);
-                }
-            }
-            (0xD8, 0xD0..=0xDF) => {
-                // fcom / fcomp st(i)
-                let s0 = fpu_slot(b, 0);
-                let si = fpu_slot(b, *i);
-                let lhs = b.load_fp_reg(&s0);
-                let rhs = b.load_fp_reg(&si);
-                fpu_compare(b, &lhs, &rhs);
-                if modrm >= 0xD8 {
-                    fpu_pop(b);
-                }
-            }
-            (0xDE, 0xD9) => {
-                // fcompp
-                let s0 = fpu_slot(b, 0);
-                let s1 = fpu_slot(b, 1);
-                let lhs = b.load_fp_reg(&s0);
-                let rhs = b.load_fp_reg(&s1);
-                fpu_compare(b, &lhs, &rhs);
-                fpu_pop(b);
-                fpu_pop(b);
-            }
-            _ => emit_trap(b, abi::TRAP_UNREACHABLE, va),
-        },
-        _ => emit_trap(b, abi::TRAP_UNREACHABLE, va),
-    }
 }

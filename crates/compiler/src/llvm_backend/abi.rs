@@ -11,6 +11,7 @@ pub const SIMS_GUEST_ABI_VERSION: u32 = 1;
 
 pub const ACTUAL_RETURN_UNWIND: u32 = 0xFFFF_FFFE;
 pub const ACTUAL_RETURN_NONE: u32 = 0xFFFF_FFFF;
+pub const SIMS_RESUME_RESOLVE_VA: u32 = 0xFFFF_FFFF;
 
 pub const API_BASE: u32 = 0x0080_0000;
 pub const API_END: u32 = 0x0090_0000;
