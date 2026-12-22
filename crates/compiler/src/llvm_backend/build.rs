@@ -52,12 +52,21 @@ pub fn emit_build_ninja(
         "rule cc_c\n",
         "  command = $cc -std=c11 $common_flags -c $in -o $out\n",
         "  description = CC $out\n\n",
+        "rule cc_kern\n",
+        "  command = $cc -std=c11 -O3 $arch_flags -fPIC -fvisibility=hidden ",
+        "-Wall -Wextra -Werror -Wno-unused-parameter ",
+    ));
+    let _ = writeln!(
+        s,
+        "{lto_flag} -c $in -o $out\n  description = KERN $out\n"
+    );
+    s.push_str(concat!(
         "rule link_so\n",
         "  command = $cc $common_flags $ldflags $in -lm -o $out\n",
         "  description = LINK $out\n\n",
     ));
 
-    let mut objs = Vec::with_capacity(shard_names.len() + 2);
+    let mut objs = Vec::with_capacity(shard_names.len() + 3);
     for shard in shard_names {
         let obj = format!("obj/{}.o", shard.trim_end_matches(".ll"));
         let _ = writeln!(s, "build {obj}: cc_ll {shard}");
@@ -67,6 +76,8 @@ pub fn emit_build_ninja(
     objs.push("obj/guest_trampoline.o".to_string());
     s.push_str("build obj/guest_rt.o: cc_c guest_rt.c\n");
     objs.push("obj/guest_rt.o".to_string());
+    s.push_str("build obj/guest_kernels_b1.o: cc_kern guest_kernels_b1.c\n");
+    objs.push("obj/guest_kernels_b1.o".to_string());
 
     let _ = writeln!(s, "\nbuild libsims_guest.so: link_so {}", objs.join(" "));
     s.push_str("default libsims_guest.so\n");

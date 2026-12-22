@@ -86,3 +86,122 @@ pub const EFLAG_ZF: u32 = 1 << 6;
 pub const EFLAG_SF: u32 = 1 << 7;
 pub const EFLAG_DF: u32 = 1 << 10;
 pub const EFLAG_OF: u32 = 1 << 11;
+
+/// Optional Bucket #1 hook domain bit masks (must match `crates/native-host/src/guest_abi.rs`).
+pub const SIMS_HOOK_STRING_HASH: u32 = 1 << 0;
+pub const SIMS_HOOK_COMPOSITOR_565: u32 = 1 << 1;
+pub const SIMS_HOOK_STATIC_FTOL: u32 = 1 << 3;
+pub const SIMS_HOOK_IAT_SHIMS: u32 = 1 << 4;
+pub const SIMS_HOOK_2D_BLIT: u32 = 1 << 5;
+pub const SIMS_HOOK_ISO_RENDER: u32 = 1 << 6;
+pub const SIMS_HOOK_CONTAINERS: u32 = 1 << 7;
+pub const SIMS_HOOK_AUDIO: u32 = 1 << 8;
+pub const SIMS_HOOK_PAN: u32 = 1 << 9;
+
+/// 16 Zero-FFI Win32 IAT leaf shims (Bucket 1A: 9 `user32` Rect*, 5 `kernel32` Interlocked*,
+/// 2 `kernel32` CriticalSection via guest-RAM `CS_MIRROR_MAGIC` mirror, strictly `0` LSE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InlineApi {
+    OffsetRect,
+    InflateRect,
+    SetRect,
+    SetRectEmpty,
+    CopyRect,
+    IntersectRect,
+    UnionRect,
+    IsRectEmpty,
+    PtInRect,
+    InterlockedIncrement,
+    InterlockedDecrement,
+    InterlockedExchange,
+    InterlockedExchangeAdd,
+    InterlockedCompareExchange,
+    EnterCriticalSection,
+    LeaveCriticalSection,
+}
+
+impl InlineApi {
+    pub const ALL: [Self; 16] = [
+        Self::OffsetRect,
+        Self::InflateRect,
+        Self::SetRect,
+        Self::SetRectEmpty,
+        Self::CopyRect,
+        Self::IntersectRect,
+        Self::UnionRect,
+        Self::IsRectEmpty,
+        Self::PtInRect,
+        Self::InterlockedIncrement,
+        Self::InterlockedDecrement,
+        Self::InterlockedExchange,
+        Self::InterlockedExchangeAdd,
+        Self::InterlockedCompareExchange,
+        Self::EnterCriticalSection,
+        Self::LeaveCriticalSection,
+    ];
+
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::OffsetRect => "offset_rect",
+            Self::InflateRect => "inflate_rect",
+            Self::SetRect => "set_rect",
+            Self::SetRectEmpty => "set_rect_empty",
+            Self::CopyRect => "copy_rect",
+            Self::IntersectRect => "intersect_rect",
+            Self::UnionRect => "union_rect",
+            Self::IsRectEmpty => "is_rect_empty",
+            Self::PtInRect => "pt_in_rect",
+            Self::InterlockedIncrement => "interlocked_inc",
+            Self::InterlockedDecrement => "interlocked_dec",
+            Self::InterlockedExchange => "interlocked_xchg",
+            Self::InterlockedExchangeAdd => "interlocked_xadd",
+            Self::InterlockedCompareExchange => "interlocked_cmpxchg",
+            Self::EnterCriticalSection => "enter_cs",
+            Self::LeaveCriticalSection => "leave_cs",
+        }
+    }
+
+    pub const fn arity(self) -> u32 {
+        match self {
+            Self::OffsetRect
+            | Self::InflateRect
+            | Self::IntersectRect
+            | Self::UnionRect
+            | Self::PtInRect
+            | Self::InterlockedCompareExchange => 3,
+            Self::SetRect => 5,
+            Self::CopyRect | Self::InterlockedExchange | Self::InterlockedExchangeAdd => 2,
+            Self::SetRectEmpty
+            | Self::IsRectEmpty
+            | Self::InterlockedIncrement
+            | Self::InterlockedDecrement
+            | Self::EnterCriticalSection
+            | Self::LeaveCriticalSection => 1,
+        }
+    }
+}
+
+/// Match a PE `(dll, name)` import to one of the 16 zero-FFI Win32 IAT leaf shims.
+pub fn match_inline_api(dll: &str, name: &str) -> Option<InlineApi> {
+    let lower = dll.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
+    match (stem, name) {
+        ("user32", "OffsetRect") => Some(InlineApi::OffsetRect),
+        ("user32", "InflateRect") => Some(InlineApi::InflateRect),
+        ("user32", "SetRect") => Some(InlineApi::SetRect),
+        ("user32", "SetRectEmpty") => Some(InlineApi::SetRectEmpty),
+        ("user32", "CopyRect") => Some(InlineApi::CopyRect),
+        ("user32", "IntersectRect") => Some(InlineApi::IntersectRect),
+        ("user32", "UnionRect") => Some(InlineApi::UnionRect),
+        ("user32", "IsRectEmpty") => Some(InlineApi::IsRectEmpty),
+        ("user32", "PtInRect") => Some(InlineApi::PtInRect),
+        ("kernel32", "InterlockedIncrement") => Some(InlineApi::InterlockedIncrement),
+        ("kernel32", "InterlockedDecrement") => Some(InlineApi::InterlockedDecrement),
+        ("kernel32", "InterlockedExchange") => Some(InlineApi::InterlockedExchange),
+        ("kernel32", "InterlockedExchangeAdd") => Some(InlineApi::InterlockedExchangeAdd),
+        ("kernel32", "InterlockedCompareExchange") => Some(InlineApi::InterlockedCompareExchange),
+        ("kernel32", "EnterCriticalSection") => Some(InlineApi::EnterCriticalSection),
+        ("kernel32", "LeaveCriticalSection") => Some(InlineApi::LeaveCriticalSection),
+        _ => None,
+    }
+}

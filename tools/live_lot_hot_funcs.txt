@@ -1,0 +1,13 @@
+# Live-Lot hot checkpoint VAs observed in real RG351MP M5 sims.log (230s gameplay)
+# sims-compile automatically promotes any function containing these VAs to full -O2 + ThinLTO + PGO.
+0x004017cd
+0x005bed31
+0x005b8e8c
+0x005b8ef0
+0x004c9e79
+0x00633e62
+0x00633e6d
+0x00634fa0
+0x00634eb7
+0x00638160
+0x0063819f

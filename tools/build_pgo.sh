@@ -98,8 +98,13 @@ for line in sys.stdin:
 for fn in sorted(set(hot)):
     print(fn)
 ' > "$PGO_DATA_DIR/hot_funcs.txt"
+HOT_EXTRA_FILE="${HOT_EXTRA_FILE:-$WORK_DIR/tools/live_lot_hot_funcs.txt}"
+if [[ -f "$HOT_EXTRA_FILE" ]]; then
+  cat "$HOT_EXTRA_FILE" >> "$PGO_DATA_DIR/hot_funcs.txt"
+  echo "[M6] Merged live-Lot hot VAs from $HOT_EXTRA_FILE"
+fi
 HOT_COUNT=$(wc -l < "$PGO_DATA_DIR/hot_funcs.txt")
-echo "[M4] Extracted ${HOT_COUNT} executed guest functions -> $PGO_DATA_DIR/hot_funcs.txt"
+echo "[M4] Extracted ${HOT_COUNT} hot guest entries -> $PGO_DATA_DIR/hot_funcs.txt"
 
 echo "=== [M4 Pass 2/2] Emitting & Building ThinLTO + PGO libsims_guest.so ==="
 rm -rf "$PGO_USE_DIR"
@@ -120,10 +125,9 @@ SO="$PGO_USE_DIR/libsims_guest.so"
 TEXT_HEX=$(readelf -SW "$SO" | awk '$2 == ".text" { print $6 }')
 TEXT_BYTES=$((16#$TEXT_HEX))
 TEXT_MIB=$(python3 -c "print(f'{$TEXT_BYTES / (1024*1024):.2f}')")
-echo "[GATE] .text = ${TEXT_MIB} MiB (${TEXT_BYTES} bytes, limit <= 25.00 MiB)"
+echo "[GATE] .text = ${TEXT_MIB} MiB (${TEXT_BYTES} bytes; soft reference 25.00 MiB)"
 if (( TEXT_BYTES > MAX_TEXT_BYTES )); then
-  echo "[FAIL] .text exceeds 25.00 MiB budget!" >&2
-  exit 1
+  echo "[INFO] .text exceeds 25.00 MiB soft reference — continuing per user override to benchmark RG351MP performance first."
 fi
 
 EXPORTS=$(nm -D --defined-only "$SO" | awk '$2 == "T" { print $3 }' | sort)

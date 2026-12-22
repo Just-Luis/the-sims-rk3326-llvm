@@ -12,6 +12,7 @@
 use crate::frontend::blocks::Block;
 use crate::llvm_backend::abi;
 use crate::llvm_backend::flags;
+use crate::llvm_backend::hooks::HookPlan;
 use crate::llvm_backend::ir::{int_ty, op_width, FnBuilder};
 use crate::x86::types::{Insn, Mnem, Operand};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -23,12 +24,22 @@ pub struct LowerCtx<'a> {
     /// Imports belonging to mapped guest DLLs (`gimex.dll`, `ijl10.dll`) are intentionally omitted
     /// so calls read the patched guest DLL code VA at runtime via `rt_call_indirect`.
     pub iat_by_va: &'a HashMap<u32, u32>,
+    /// Maps static Win32 IAT slot VA -> zero-FFI `InlineApi` shim (16 leaf Win32 APIs).
+    pub iat_shims: &'a HashMap<u32, abi::InlineApi>,
+    /// Maps FNV-1a-verified `Sims.exe` function entry VA -> Bucket #1 `HookPlan`.
+    pub hook_plans: &'a HashMap<u32, HookPlan>,
     pub checked_memory: bool,
     pub sync_flags_at_boundary: bool,
     /// Emit `minsize optsize` function attributes (used on non-PGO builds to keep `.text <= 25 MiB`).
     pub minsize: bool,
     /// Collects all external `@fn_XXXXXXXX` symbols referenced in this shard.
     pub external_calls: BTreeSet<u32>,
+    /// Collects inline IAT shims referenced in this shard.
+    pub used_shims: BTreeSet<abi::InlineApi>,
+    /// Collects Bucket #1 whole-function hooks referenced in this shard.
+    pub used_whole_hooks: BTreeSet<&'static str>,
+    /// Collects Bucket #1 mid-function hooks referenced in this shard.
+    pub used_mid_hooks: BTreeSet<&'static str>,
 }
 
 /// Output of lowering one discovered guest function.
@@ -71,6 +82,7 @@ pub fn lower_function(
     block_index: &HashMap<u32, usize>,
     ctx: &mut LowerCtx<'_>,
 ) -> LoweredFunction {
+    let plan = ctx.hook_plans.get(&entry_va).copied();
     let has_calls = function_has_calls(blocks);
     let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
     b.begin_function_entry(entry_va, function_uses_df(blocks), has_calls, ctx.minsize);
@@ -85,6 +97,12 @@ pub fn lower_function(
         for insn in &block.insns {
             if b.terminated {
                 break;
+            }
+            if let Some(mh) = plan.and_then(|p| p.mid_at(insn.va)) {
+                if block_index.contains_key(&mh.target) {
+                    ctx.used_mid_hooks.insert(mh.helper);
+                    emit_mid_hook_guard(&mut b, mh);
+                }
             }
             lower_insn(
                 &mut b,
@@ -109,10 +127,19 @@ pub fn lower_function(
         }
     }
 
-    // Splice entry terminator (either straight jump for leaf functions, or cold resume switch)
+    // Splice entry terminator (either straight jump for leaf functions, or cold resume switch),
+    // optionally routing normal entry (`resume_id == 0`) through a Bucket #1 whole-function hook.
+    let normal_entry_lbl = if let Some(wh) = plan.and_then(|p| p.whole_func) {
+        ctx.used_whole_hooks.insert(wh.helper);
+        emit_whole_hook_blocks(&mut b, wh, entry_va);
+        "whole_hook_check".to_string()
+    } else {
+        format!("bb_{entry_va:08x}")
+    };
+
     let mut entry_tail = String::new();
     if resume_points.is_empty() {
-        entry_tail.push_str(&format!("  br label %bb_{entry_va:08x}\n"));
+        entry_tail.push_str(&format!("  br label %{normal_entry_lbl}\n"));
     } else {
         let resume_off = abi::RESUME_NEXT as usize * 4;
         entry_tail.push_str(&format!(
@@ -122,7 +149,7 @@ pub fn lower_function(
              \x20 %esp_init = load i32, ptr %reg.4, align 4\n\
              \x20 %esp_lim = select i1 %is_res, i32 -1, i32 %esp_init\n\
              \x20 store i32 %esp_lim, ptr %entry_sp, align 4\n\
-             \x20 br i1 %is_res, label %resume_dispatch, label %bb_{entry_va:08x}\n\
+             \x20 br i1 %is_res, label %resume_dispatch, label %{normal_entry_lbl}\n\
              resume_dispatch:\n\
              \x20 store i32 0, ptr %res_ptr, align 4\n\
              \x20 switch i32 %res_id, label %bb_{entry_va:08x} ["
@@ -360,10 +387,20 @@ fn lower_insn(
                 // Indirect jump: static IAT thunk jump, switch jump table, or general indirect jump
                 if let Some(api_va) = static_iat_api_va(&insn.ops[0], ctx) {
                     b.spill_gprs_to_cpu();
-                    b.line(&format!(
-                        "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
-                        api_va as i32, va as i32
-                    ));
+                    if let Some(shim) = static_iat_shim(&insn.ops[0], ctx) {
+                        ctx.used_shims.insert(shim);
+                        b.line(&format!(
+                            "call void @rt_dispatch_shim_{}(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                            shim.suffix(),
+                            api_va as i32,
+                            va as i32
+                        ));
+                    } else {
+                        b.line(&format!(
+                            "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                            api_va as i32, va as i32
+                        ));
+                    }
                     b.reload_gprs_from_cpu();
                     b.emit_ret_state();
                 } else {
@@ -427,14 +464,24 @@ fn lower_insn(
                     b.reload_gprs_from_cpu();
                 }
             } else if let Some(api_va) = static_iat_api_va(&insn.ops[0], ctx) {
-                // Static Win32 IAT call: push ret_va, sync GuestCpu, invoke host dispatch_import
+                // Static Win32 IAT call: push ret_va, sync GuestCpu, invoke inline shim or host dispatch_import
                 b.push32(&format!("{}", ret_va as i32), va);
                 b.store_cpu_reg(abi::ACTUAL_RETURN, &format!("{none_i32}"));
                 b.spill_gprs_to_cpu();
-                b.line(&format!(
-                    "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
-                    api_va as i32, va as i32
-                ));
+                if let Some(shim) = static_iat_shim(&insn.ops[0], ctx) {
+                    ctx.used_shims.insert(shim);
+                    b.line(&format!(
+                        "call void @rt_dispatch_shim_{}(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                        shim.suffix(),
+                        api_va as i32,
+                        va as i32
+                    ));
+                } else {
+                    b.line(&format!(
+                        "call void @rt_dispatch_import(ptr %cpu, ptr %mem, i32 {}, i32 {})",
+                        api_va as i32, va as i32
+                    ));
+                }
                 b.reload_gprs_from_cpu();
             } else {
                 // Indirect call (`call r32` or `call [m32]`): evaluate target BEFORE pushing ret_va!
@@ -541,6 +588,93 @@ fn static_iat_api_va(op: &Operand, ctx: &LowerCtx<'_>) -> Option<u32> {
     } else {
         None
     }
+}
+
+fn static_iat_shim(op: &Operand, ctx: &LowerCtx<'_>) -> Option<abi::InlineApi> {
+    let Operand::Mem(m) = op else {
+        return None;
+    };
+    if m.base == -1 && m.index == -1 && !m.fs && m.size == 4 {
+        ctx.iat_shims.get(&(m.disp as u32)).copied()
+    } else {
+        None
+    }
+}
+
+/// Emit whole-function Bucket #1 hook check/call/hit blocks branched to from `entry` when `resume_id == 0`.
+fn emit_whole_hook_blocks(b: &mut FnBuilder, wh: crate::llvm_backend::hooks::WholeHook, entry_va: u32) {
+    let call_lbl = b.lbl("whole_hook_call");
+    let hit_lbl = b.lbl("whole_hook_hit");
+    b.label("whole_hook_check");
+    let mp = b.cpu_field_ptr(abi::CPU_OFF_HOOK_MASK);
+    let mask = b.tmp();
+    let masked = b.tmp();
+    let enabled = b.tmp();
+    b.line(&format!("{mask} = load i32, ptr {mp}, align 4"));
+    b.line(&format!("{masked} = and i32 {mask}, {}", wh.bit as i32));
+    b.line(&format!("{enabled} = icmp ne i32 {masked}, 0"));
+    b.line(&format!(
+        "br i1 {enabled}, label %{call_lbl}, label %bb_{entry_va:08x}"
+    ));
+
+    b.label(&call_lbl);
+    b.spill_gprs_to_cpu();
+    let rc = b.tmp();
+    let hit = b.tmp();
+    b.line(&format!(
+        "{rc} = call i32 @{}(ptr %cpu, ptr %mem, i32 {})",
+        wh.helper, entry_va as i32
+    ));
+    b.reload_gprs_from_cpu();
+    b.line(&format!("{hit} = icmp ne i32 {rc}, 0"));
+    b.line(&format!(
+        "br i1 {hit}, label %{hit_lbl}, label %bb_{entry_va:08x}"
+    ));
+
+    b.label(&hit_lbl);
+    b.emit_ret_state();
+}
+
+/// Emit mid-function Bucket #1 hook guard right before lowering the instruction at `mh.hook_va`.
+fn emit_mid_hook_guard(b: &mut FnBuilder, mh: &crate::llvm_backend::hooks::MidHook) {
+    let call_lbl = b.lbl("mid_hook_call");
+    let hit_lbl = b.lbl("mid_hook_hit");
+    let fall_lbl = b.lbl("mid_hook_fall");
+
+    let mp = b.cpu_field_ptr(abi::CPU_OFF_HOOK_MASK);
+    let mask = b.tmp();
+    let masked = b.tmp();
+    let enabled = b.tmp();
+    b.line(&format!("{mask} = load i32, ptr {mp}, align 4"));
+    b.line(&format!("{masked} = and i32 {mask}, {}", mh.bit as i32));
+    b.line(&format!("{enabled} = icmp ne i32 {masked}, 0"));
+    b.line(&format!(
+        "br i1 {enabled}, label %{call_lbl}, label %{fall_lbl}"
+    ));
+
+    b.label(&call_lbl);
+    b.spill_gprs_to_cpu();
+    if mh.writes_flags {
+        let ef = flags::pack_eflags(b);
+        b.store_cpu_reg(abi::FLAGS, &ef);
+    }
+    let rc = b.tmp();
+    let hit = b.tmp();
+    b.line(&format!("{rc} = call i32 @{}(ptr %cpu, ptr %mem)", mh.helper));
+    b.reload_gprs_from_cpu();
+    b.line(&format!("{hit} = icmp ne i32 {rc}, 0"));
+    b.line(&format!(
+        "br i1 {hit}, label %{hit_lbl}, label %{fall_lbl}"
+    ));
+
+    b.label(&hit_lbl);
+    if mh.writes_flags {
+        let ef = b.load_cpu_reg(abi::FLAGS);
+        flags::unpack_eflags(b, &ef);
+    }
+    b.line(&format!("br label %bb_{:08x}", mh.target));
+
+    b.label(&fall_lbl);
 }
 
 fn emit_external_tail_jump(b: &mut FnBuilder, target: u32, va: u32, ctx: &mut LowerCtx<'_>) {

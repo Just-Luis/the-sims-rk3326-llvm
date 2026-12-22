@@ -12,6 +12,7 @@
 pub mod abi;
 pub mod build;
 pub mod flags;
+pub mod hooks;
 pub mod ir;
 pub mod lower;
 pub mod lower_alu;
@@ -129,10 +130,23 @@ pub fn emit_llvm_project(
         .filter_map(|(_, minfo)| minfo.name.as_ref().map(|n| n.to_ascii_lowercase()))
         .collect();
     let mut iat_by_va: HashMap<u32, u32> = HashMap::new();
+    let mut iat_shims: HashMap<u32, abi::InlineApi> = HashMap::new();
+    let mut shim_api_entries: Vec<(u32, u8)> = Vec::new();
     let mut iat_idx: u32 = 0;
     for imp in &info.imports {
         if !mapped_dlls.contains(&imp.dll.to_ascii_lowercase()) {
-            iat_by_va.insert(imp.iat_va, abi::API_BASE + iat_idx * 4);
+            let api_va = abi::API_BASE + iat_idx * 4;
+            iat_by_va.insert(imp.iat_va, api_va);
+            if let Some(shim) = imp
+                .name
+                .as_deref()
+                .and_then(|n| abi::match_inline_api(&imp.dll, n))
+            {
+                iat_shims.insert(imp.iat_va, shim);
+                if let Some(pos) = abi::InlineApi::ALL.iter().position(|&a| a == shim) {
+                    shim_api_entries.push((api_va, pos as u8));
+                }
+            }
         }
         iat_idx += 1;
     }
@@ -140,9 +154,34 @@ pub fn emit_llvm_project(
         for imp in &minfo.imports {
             let rebased_va = mbase.wrapping_add(imp.iat_va.wrapping_sub(minfo.image_base));
             if !mapped_dlls.contains(&imp.dll.to_ascii_lowercase()) {
-                iat_by_va.insert(rebased_va, abi::API_BASE + iat_idx * 4);
+                let api_va = abi::API_BASE + iat_idx * 4;
+                iat_by_va.insert(rebased_va, api_va);
+                if let Some(shim) = imp
+                    .name
+                    .as_deref()
+                    .and_then(|n| abi::match_inline_api(&imp.dll, n))
+                {
+                    iat_shims.insert(rebased_va, shim);
+                    if let Some(pos) = abi::InlineApi::ALL.iter().position(|&a| a == shim) {
+                        shim_api_entries.push((api_va, pos as u8));
+                    }
+                }
             }
             iat_idx += 1;
+        }
+    }
+
+    // Detect FNV-1a-verified Bucket #1 hooks across discovered main-exe functions
+    let mut hook_plans: HashMap<u32, hooks::HookPlan> = HashMap::new();
+    let mut hooks_available: u32 = if iat_shims.is_empty() {
+        0
+    } else {
+        abi::SIMS_HOOK_IAT_SHIMS
+    };
+    for &va in funcs.keys() {
+        if let Some(plan) = hooks::detect_hook_plan(image, base, va) {
+            hooks_available |= plan.bit_mask;
+            hook_plans.insert(va, plan);
         }
     }
 
@@ -160,10 +199,14 @@ pub fn emit_llvm_project(
     })
     .to_string();
 
-    emit_from_discovered(
+    emit_from_discovered_with_hooks(
         entry_va,
         &funcs,
         &iat_by_va,
+        &iat_shims,
+        &shim_api_entries,
+        &hook_plans,
+        hooks_available,
         iat_idx,
         &metadata_json,
         diagnostics,
@@ -176,6 +219,38 @@ pub fn emit_from_discovered(
     entry_va: u32,
     funcs: &DiscoveredFunctions,
     iat_by_va: &HashMap<u32, u32>,
+    iat_count: u32,
+    metadata_json: &str,
+    diagnostics: Vec<String>,
+    config: &LlvmBackendConfig,
+) -> Result<LlvmProject, CompileError> {
+    let empty_shims = HashMap::new();
+    let empty_plans = HashMap::new();
+    emit_from_discovered_with_hooks(
+        entry_va,
+        funcs,
+        iat_by_va,
+        &empty_shims,
+        &[],
+        &empty_plans,
+        0,
+        iat_count,
+        metadata_json,
+        diagnostics,
+        config,
+    )
+}
+
+/// Emit a sharded LLVM 16 IR project with explicit inline IAT shims and Bucket #1 hook plans.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_from_discovered_with_hooks(
+    entry_va: u32,
+    funcs: &DiscoveredFunctions,
+    iat_by_va: &HashMap<u32, u32>,
+    iat_shims: &HashMap<u32, abi::InlineApi>,
+    shim_api_entries: &[(u32, u8)],
+    hook_plans: &HashMap<u32, hooks::HookPlan>,
+    hooks_available: u32,
     iat_count: u32,
     metadata_json: &str,
     diagnostics: Vec<String>,
@@ -201,23 +276,31 @@ pub fn emit_from_discovered(
         let mut ctx = lower::LowerCtx {
             known_funcs: &known_funcs,
             iat_by_va,
+            iat_shims,
+            hook_plans,
             checked_memory: config.checked_memory,
             sync_flags_at_boundary: config.sync_flags_at_boundary,
             minsize: config.pgo_profile_path.is_none() && !config.pgo_generate,
             external_calls: BTreeSet::new(),
+            used_shims: BTreeSet::new(),
+            used_whole_hooks: BTreeSet::new(),
+            used_mid_hooks: BTreeSet::new(),
         };
         let mut defined = BTreeSet::new();
         let mut body = String::with_capacity(chunk.len() * 1024);
 
         for &va in chunk {
             defined.insert(va);
+            let func_idx = func_idx_by_va[&va];
+            let (blocks, block_index) = &funcs[&va];
             ctx.minsize = if let Some(hot) = &config.pgo_hot_funcs {
                 !hot.contains(&va)
+                    && !blocks
+                        .iter()
+                        .any(|b| b.insns.iter().any(|i| hot.contains(&i.va)))
             } else {
                 config.pgo_profile_path.is_none() && !config.pgo_generate
             };
-            let func_idx = func_idx_by_va[&va];
-            let (blocks, block_index) = &funcs[&va];
             let lowered = lower::lower_function(va, blocks, block_index, &mut ctx);
             body.push_str(&lowered.ir);
             if func_idx <= u16::MAX as u32 {
@@ -227,7 +310,14 @@ pub fn emit_from_discovered(
             }
         }
 
-        let header = ir::emit_shard_header(config.target_arch, &ctx.external_calls, &defined);
+        let header = ir::emit_shard_header(
+            config.target_arch,
+            &ctx.external_calls,
+            &defined,
+            &ctx.used_shims,
+            &ctx.used_whole_hooks,
+            &ctx.used_mid_hooks,
+        );
         let mut full_ir = String::with_capacity(header.len() + body.len());
         full_ir.push_str(&header);
         full_ir.push_str(&body);
@@ -242,11 +332,22 @@ pub fn emit_from_discovered(
 
     if shard_names.is_empty() {
         let shard_name = "shard_00.ll".to_string();
-        let empty_ir = ir::emit_shard_header(config.target_arch, &BTreeSet::new(), &BTreeSet::new());
+        let empty_ir = ir::emit_shard_header(
+            config.target_arch,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         shard_names.push(shard_name.clone());
         files.push((shard_name, empty_ir));
     }
 
+    files.push((
+        "guest_rt.h".to_string(),
+        runtime_bridge::emit_guest_rt_h(config.checked_memory),
+    ));
     files.push((
         "guest_trampoline.ll".to_string(),
         runtime_bridge::emit_trampoline_ll(config.target_arch),
@@ -258,8 +359,14 @@ pub fn emit_from_discovered(
             &sorted_vas,
             &resume_entries,
             iat_count,
+            hooks_available,
+            shim_api_entries,
             metadata_json,
         ),
+    ));
+    files.push((
+        "guest_kernels_b1.c".to_string(),
+        include_str!("guest_kernels_b1.c").to_string(),
     ));
     files.push((
         "sims_guest.ver".to_string(),

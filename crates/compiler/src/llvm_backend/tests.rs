@@ -976,3 +976,174 @@ int main(int argc, char **argv) {{
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn m6_inline_iat_shims_and_bucket1_hooks() {
+    if !has_tool("clang-16") || !has_tool("ninja") || !has_tool("llvm-as-16") {
+        return;
+    }
+
+    // 0x0040_2000: push 0x00020000; call dword ptr [0x00405000]; ret
+    //   where [0x00405000] is static IAT slot for kernel32!InterlockedIncrement
+    let fn_iat: [u8; 12] = [
+        0x68, 0x00, 0x00, 0x02, 0x00, // push 0x00020000
+        0xFF, 0x15, 0x00, 0x50, 0x40, 0x00, // call [0x00405000]
+        0xC3, // ret
+    ];
+    // 0x0040_2100: mov eax, 99; ret (hooked by rt_hook_ctz_00435221 when SIMS_HOOK_CONTAINERS is set)
+    let fn_ctz: [u8; 6] = [
+        0xB8, 0x63, 0x00, 0x00, 0x00, // mov eax, 99
+        0xC3, // ret
+    ];
+
+    let (_, funcs) = decode_synthetic(&[(0x0040_2000, &fn_iat), (0x0040_2100, &fn_ctz)]);
+    let mut iat_by_va = HashMap::new();
+    iat_by_va.insert(0x0040_5000, abi::API_BASE);
+    let mut iat_shims = HashMap::new();
+    iat_shims.insert(0x0040_5000, abi::InlineApi::InterlockedIncrement);
+    let shim_api_entries = [(abi::API_BASE, 9u8)]; // InterlockedIncrement
+
+    let mut hook_plans = HashMap::new();
+    hook_plans.insert(
+        0x0040_2100,
+        crate::llvm_backend::hooks::HookPlan {
+            bit_mask: abi::SIMS_HOOK_CONTAINERS,
+            whole_func: Some(crate::llvm_backend::hooks::WholeHook {
+                bit: abi::SIMS_HOOK_CONTAINERS,
+                helper: "rt_hook_ctz_00435221",
+            }),
+            mid_hooks: &[],
+        },
+    );
+    let hooks_available = abi::SIMS_HOOK_IAT_SHIMS | abi::SIMS_HOOK_CONTAINERS;
+
+    let cfg = LlvmBackendConfig {
+        shard_count: 1,
+        target_arch: TargetArch::Aarch64CortexA35,
+        enable_thin_lto: false,
+        pgo_generate: false,
+        pgo_profile_path: None,
+        pgo_hot_funcs: None,
+        checked_memory: false,
+        sync_flags_at_boundary: false,
+    };
+
+    let project = emit_from_discovered_with_hooks(
+        0x0040_2000,
+        &funcs,
+        &iat_by_va,
+        &iat_shims,
+        &shim_api_entries,
+        &hook_plans,
+        hooks_available,
+        1,
+        "{}",
+        vec![],
+        &cfg,
+    )
+    .expect("emit_from_discovered_with_hooks");
+
+    let dir = std::env::temp_dir().join(format!("sims_llvm_m6_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let driver = format!(
+        r#"{DRIVER_HEADER}
+static uint32_t g_import_hits = 0;
+static void on_import_count(void *ctx, GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {{
+    g_import_hits++;
+    on_import(ctx, cpu, mem, api_va);
+}}
+
+int main(int argc, char **argv) {{
+    (void)argc;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) {{ fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }}
+    const GuestModuleInfo *(*info_fn)(void) = dlsym(h, "sims_guest_info");
+    int32_t (*init_fn)(const GuestHostCallbacks *) = dlsym(h, "sims_guest_init");
+    void (*run_at)(GuestCpu *, uint8_t *, uint32_t) = dlsym(h, "sims_guest_run_at");
+
+    const GuestModuleInfo *info = info_fn();
+    if (info->hooks_available != {hooks_available}u) {{
+        fprintf(stderr, "BAD hooks_available=0x%x\n", info->hooks_available);
+        return 2;
+    }}
+
+    GuestHostCallbacks cb = {{ 1, 0, NULL, on_import_count, NULL, NULL, on_trap }};
+    if (init_fn(&cb) != 0) return 3;
+
+    uint8_t *mem = calloc(1, 0x01000000u);
+    GuestCpu cpu;
+
+    /* 1. Inline IAT shim ON: InterlockedIncrement([0x20000]) -> 42, 0 host FFI calls */
+    uint32_t init_val = 41u;
+    memcpy(mem + 0x00020000u, &init_val, 4);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.hook_mask = 0xFFFFFFFFu;
+    cpu.regs[4] = 0x00E00000u;
+    uint32_t ret0 = 0x00409999u;
+    memcpy(mem + 0x00E00000u, &ret0, 4);
+    run_at(&cpu, mem, 0x00402000u);
+    uint32_t after = 0;
+    memcpy(&after, mem + 0x00020000u, 4);
+    if (cpu.regs[0] != 42u || after != 42u || g_import_hits != 0u || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "SHIM_ON FAIL eax=%u mem=%u hits=%u ab=%u\n", cpu.regs[0], after, g_import_hits, cpu.abort_flag);
+        return 4;
+    }}
+
+    /* 2. Inline IAT shim OFF: falls back to host dispatch_import */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.hook_mask = 0u;
+    cpu.regs[4] = 0x00E00000u;
+    memcpy(mem + 0x00E00000u, &ret0, 4);
+    run_at(&cpu, mem, 0x00402000u);
+    if (g_import_hits != 1u || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "SHIM_OFF FAIL hits=%u ab=%u\n", g_import_hits, cpu.abort_flag);
+        return 5;
+    }}
+
+    /* 3. Bucket #1 whole-function hook ON: rt_hook_ctz_00435221([esp+4]=0x80, [esp+8]=0) -> eax=7 */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.hook_mask = 0xFFFFFFFFu;
+    cpu.regs[4] = 0x00E00000u;
+    uint32_t ctz_mask = 0x80u, ctz_mode = 0u;
+    memcpy(mem + 0x00E00000u, &ret0, 4);
+    memcpy(mem + 0x00E00004u, &ctz_mask, 4);
+    memcpy(mem + 0x00E00008u, &ctz_mode, 4);
+    run_at(&cpu, mem, 0x00402100u);
+    if (cpu.regs[0] != 7u || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "CTZ_ON FAIL eax=%u ab=%u\n", cpu.regs[0], cpu.abort_flag);
+        return 6;
+    }}
+
+    /* 4. Bucket #1 whole-function hook OFF: runs LLVM IR body -> eax=99 */
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.host = &cb; cpu.mem_size = 0x01000000u;
+    cpu.hook_mask = 0u;
+    cpu.regs[1] = 0x80u;
+    cpu.regs[4] = 0x00E00000u;
+    memcpy(mem + 0x00E00000u, &ret0, 4);
+    run_at(&cpu, mem, 0x00402100u);
+    if (cpu.regs[0] != 99u || cpu.abort_flag != 0u) {{
+        fprintf(stderr, "CTZ_OFF FAIL eax=%u ab=%u\n", cpu.regs[0], cpu.abort_flag);
+        return 7;
+    }}
+
+    free(mem);
+    dlclose(h);
+    printf("M6_SHIMS_AND_HOOKS_OK\n");
+    return 0;
+}}
+"#
+    );
+
+    let stdout = build_and_run_c_harness(&dir, &project, &driver);
+    assert!(
+        stdout.contains("M6_SHIMS_AND_HOOKS_OK"),
+        "unexpected stdout: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
