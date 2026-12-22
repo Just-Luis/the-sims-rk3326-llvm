@@ -1,0 +1,16 @@
+[package]
+name = "sims-compiler"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "PE32/x86 frontend and register-pinned LLVM IR static recompiler for RK3326 ARM64"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+object = { version = "0.37", default-features = false, features = ["read_core", "pe", "unaligned"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

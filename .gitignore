@@ -1,0 +1,21 @@
+/target/
+/dist/
+/crates/*/target/
+/crates/*/Cargo.lock
+
+# Copyrighted game assets & recompiled build artifacts (never commit)
+/gamedata/
+/saves/
+/build_cache/
+/generated_llvm/
+*.ll
+*.bc
+*.o
+*.so
+*.snap
+*.profraw
+*.profdata
+Sims.exe
+gimex.dll
+gimexrtz.dll
+ijl10.dll

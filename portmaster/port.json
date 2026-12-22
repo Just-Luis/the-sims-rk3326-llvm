@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "name": "thesims.zip",
+  "items": [
+    "The Sims.sh",
+    "thesims"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "The Sims: Complete Collection",
+    "porter": [
+      "Just-Luis"
+    ],
+    "desc": "Direct x86-to-C/ARM64 static recompiler port of The Sims: Complete Collection for RK3326 handhelds (R36S, R36H, BattleXP G350, RG351MP) and PortMaster CFWs.",
+    "desc_md": null,
+    "inst": "Copy your legally owned The Sims: Complete Collection game files into ports/thesims/gamedata/ and place your compiled libsims_guest.so into ports/thesims/libsims_guest.so. See ports/thesims/README.md for details.",
+    "inst_md": null,
+    "genres": [
+      "simulation"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": null,
+    "reqs": [
+      "analog_2",
+      "opengl"
+    ],
+    "arch": [
+      "aarch64"
+    ]
+  }
+}

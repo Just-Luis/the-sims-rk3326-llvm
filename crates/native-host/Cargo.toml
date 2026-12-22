@@ -1,0 +1,25 @@
+[package]
+name = "sims-host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Wasmtime-free native host for direct x86-to-C recompiled libsims_guest.so"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23.1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+libc = "0.2"
+lz4_flex = "0.11"
+png = "0.17"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sims-compiler = { path = "../compiler" }
+sims-runtime = { path = "../runtime" }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }
+
+[lints]
+workspace = true
