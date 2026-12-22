@@ -189,4 +189,13 @@ caller_regsfirst_8:
   - **Binary Gates (`/srv/sims-cache/llvm-m6b-o2/libsims_guest.so`, `35,250,480 B`, SHA-256 `2bf3306373870193daac0f58ada806f4fba988f4ed8fc31fb99bc031c8fe8cbb`):**
     - **`.text = 28.98 MiB`** (`30,386,704 B`; permitted per user `.text` override to benchmark RG351MP live-Lot performance first), **`0` LSE**, **`GLIBC_2.29`**, strictly **`5`** exports, `hooks_available = 0x3fb`.
   - **Headless Verification:** Bit-exact `frame_0001.png` (`e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79`), **`0`** lowercase `InterlockedExchange`/`InterlockedDecrement`/`InflateRect` calls in Top 25 Win32 APIs, `0` crashes, `0` traps.
-  - **Staged:** Atomically staged (`os.fsync` + read-back SHA-256 `2bf33063...`) to `dist/libsims_guest.so` and `E:\ports\thesims\libsims_guest.so` (ready for RG351MP A/B live-Lot test).
+  - **Staged:** Atomically staged (`os.fsync` + read-back SHA-256 `2bf33063...`) to `dist/libsims_guest.so` and `E:\ports\thesims\libsims_guest.so`.
+  - **RG351MP Real-Hardware Verification (`E:\ports\thesims\sims.log`, `198.03 s`, `7,546` frames, `hooks=0x3fb`, `0` crashes, `0` traps, clean `ExitProcess(0)`):**
+    - **Neighborhood steady-state:** **`53.5–55.3 FPS`** (vs `51.5 FPS` in `M6`, `33.7 FPS` in `M5` -> **`+64.1%` vs `M5`**, confirming `.text = 28.98 MiB` caused zero i-cache regression on Cortex-A35).
+    - **Live Lot steady-state:** **`44.1–51.9 FPS`** (peaked at **`51.9 FPS`**, sustained `44–49 FPS`; heavy panning/Buy-mode **`24.8–38.9 FPS`** vs `4.2–16.0 FPS` dips in `M6`).
+    - **Overall session average:** **`38.10 FPS` (`26.2 ms/frame`)** vs `15.24 FPS` (`65.6 ms/f`) in `M6` (**`2.50×`**) and `10.28 FPS` (`97.3 ms/f`) in `M5` (**`3.71×`**):
+      - `Guest C + dispatch`: **`18.4 ms/frame`** (`70.0%`) vs `53.8 ms/frame` in `M6` (**`2.92×` faster**) and `67.4 ms/frame` in `M5` (**`3.66×` faster**).
+      - `tid=1 Host API exec`: **`7.9 ms/frame`** (`30.0%`) vs `11.8 ms/frame` in `M6` (**`-33.1%`**) and `29.1 ms/frame` in `M5` (**`-72.9%`**).
+    - **O(1) `manifest()` IAT Shim Verification:** **`0`** calls to `kernel32.dll!InterlockedExchange`, `kernel32.dll!InterlockedDecrement`, or `user32.dll!InflateRect` in Top 25 Win32 APIs (down from `1,290,531` calls / `1.61 s` in `M6`).
+    - **Audio & Stability:** `symphonia` `MP3Decode ok=5,353, nonzero=5,274, fallback=0, resets=0 (0.20 ms/f)` (`nhood1.mp3` + `buy1.mp3`); `44100 Hz` ALSA `mix_audio = 0.9%` wall; `LZ4-v2` restore `4.59 s`; `RSS = 201.8 -> 326.6 MiB`, `temp = 60°C` @ `1296 MHz`.
+    - **Remaining Top Host Hotspots:** `ddraw.dll!Surface_Blt` (`26.58 s`, `3.52 ms/f`), `ddraw.dll!D3DDevice_DrawIndexedPrimitive` (`15.87 s`, `2.10 ms/f`), `USER32.dll!DispatchMessageA` (`4.88 s`, `0.65 ms/f`).

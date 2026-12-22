@@ -55,9 +55,10 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (Awaiting RG351MP `M6b` Live-Lot Benchmark)
+## 4. Next Steps (All Milestones `M0`–`M6b` Verified on RG351MP)
 
-All planned milestones **`M0`–`M6`** plus **`M6b` (Global `-O2` + O(1) `manifest()` IAT Shims)** are complete and atomically staged (`dist/libsims_guest.so` & `E:\ports\thesims\libsims_guest.so`, SHA-256 `2bf3306373870193daac0f58ada806f4fba988f4ed8fc31fb99bc031c8fe8cbb`, `.text = 28.98 MiB`, `0` LSE, `GLIBC_2.29`, 5 exports, bit-exact `frame_0001.png` `e848c17f...`).
+All planned milestones **`M0`–`M6b`** are **`DONE`** and verified on real RG351MP hardware (`M6b`: **`53.5–55.3 FPS`** Neighborhood, **`44.1–51.9 FPS`** live Lot steady-state, **`38.10 FPS` (`26.2 ms/f`)** session average across `7,546` frames — `Guest 18.4 ms/f`, `Host 7.9 ms/f`, `0` lowercase IAT shim misses, `MP3Decode ok=5353 fb=0`, `0` crashes, `ExitProcess(0)`).
 
-1. **Test `M6b` on RG351MP** and inspect `E:\ports\thesims\sims.log` to measure live-Lot / panning FPS gains from global `-O2` + zero-FFI `InterlockedExchange`/`InterlockedDecrement`/`InflateRect` (and verify `.text = 28.98 MiB` causes no i-cache regression).
-2. **Optional Next:** `T7.5` (`E1`: True 2-Layer GPU World + HUD Separation) for artifact-free 60 FPS visual smooth panning on Mali-G31, or selective SPR2/iso span hooks if live-Lot panning still shows dips.
+Optional future polish if desired:
+1. **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation):** Snapshot clean World framebuffer right after `HouseViewer::Draw` (`0x004a8b45`) + NEON HUD diff so `SIMS_GPU_SMOOTH_PAN="1"` gives artifact-free 60 FPS visual panning on Mali-G31.
+2. **Host Blit / D3D Tuning:** `ddraw.dll!Surface_Blt` (`3.52 ms/f`) and `ddraw.dll!D3DDevice_DrawIndexedPrimitive` (`2.10 ms/f`) are now the top remaining host hotspots.
