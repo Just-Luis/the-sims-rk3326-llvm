@@ -8,7 +8,7 @@ Copyrighted game assets and compiled guest code are **not** included in this pac
 
 1. Extract the PortMaster package into your `ports/` directory (`The Sims.sh` and `thesims/`).
 2. Copy your legally owned *The Sims: Complete Collection* game files (`Sims.exe`, `gimex.dll`, `ijl10.dll`, `GameData/`, `UIGraphics/`, `UserData*`, `ExpansionPack*`, `Music/`, `SoundData/`, etc.) into `ports/thesims/gamedata/`.
-3. Compile your own `libsims_guest.so` using `recomp_c` (targeting Cortex-A35 ARMv8.0-A) and copy it to `ports/thesims/libsims_guest.so`.
+3. Compile your own `libsims_guest.so` using `sims-compile` / `tools/build_pgo.sh` (targeting Cortex-A35 ARMv8.0-A) and copy it to `ports/thesims/libsims_guest.so`.
 4. Launch **The Sims** from PortMaster / Ports.
 
 ## Default Handheld Controls (SDL2 `GameController`)

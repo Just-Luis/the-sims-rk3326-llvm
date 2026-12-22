@@ -18,10 +18,12 @@ HOST_BIN="${CARGO_TARGET_DIR:-$REPO_ROOT/target}/release/sims-host"
 
 echo "=== 2. Running binary & script gates ==="
 bash -n "$REPO_ROOT/portmaster/The Sims.sh"
-if grep -q $'\r' "$REPO_ROOT/portmaster/The Sims.sh"; then
-    echo "ERROR: portmaster/The Sims.sh contains CRLF (\\r)" >&2
-    exit 1
-fi
+for f in "$REPO_ROOT/portmaster/The Sims.sh" "$REPO_ROOT/portmaster/thesims/sims.cfg" "$REPO_ROOT/portmaster/thesims/controls.cfg"; do
+    if grep -q $'\r' "$f"; then
+        echo "ERROR: $f contains CRLF (\\r)" >&2
+        exit 1
+    fi
+done
 
 BAD_GLIBC="$(readelf --version-info "$HOST_BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -u | awk -F_ '{
     split($2, v, ".");

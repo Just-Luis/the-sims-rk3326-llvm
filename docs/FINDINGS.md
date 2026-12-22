@@ -137,3 +137,23 @@ caller_regsfirst_8:
     | 20s Cold-Boot + Neighborhood (back-to-back) | `275` frames (`13.37 FPS`, Guest `63.1 ms/f`) | **`455` frames (`22.45 FPS`, Guest `34.6 ms/f`)** | **`+67.9%` FPS (`1.82×` guest)** |
     | Warm-Boot Steady-State Neighborhood (`LZ4-v2`) | `48.46 FPS` (`20.6 ms/f`) | **`61.01 FPS` (`16.4 ms/f`, Guest `13.8 ms/f`, Host `2.6 ms/f`)** | **`+25.9%` FPS** |
   - **Warm-Boot `LZ4-v2` Roundtrip (`M4` PGO):** Saved `51.49 MiB` `SIMS1SNAP02` (`114.03 MiB` RAM) in `629.96 ms`; restored ready in **`275.55 ms`** (`RSS = 245.7 MiB`), rendered **`1,237` frames in `20.28 s` (`61.01 FPS avg`)** streaming `nhood2.mp3` natively in LLVM IR (`0.1%` wall, `0` traps, `0` crashes).
+
+### `M5` RG351MP Real-Hardware Benchmark & PortMaster Release (`2026-12-22`, Pure LLVM IR `hooks_available = 0x0`)
+- **Hardware & Environment:** RG351MP (`4× Cortex-A35 @ 1296 MHz` sustained, Mali-G31 OpenGL ES 3.2, `1 GB RAM`, `dArkOSen`, `Linux 4.4.189`, `SDL_VIDEODRIVER=kmsdrm`, `SDL_AUDIODRIVER=alsa`, `44100 Hz` stereo audio, `GO-Super Gamepad`).
+- **Staged & Verified Package (`os.fsync` + read-back SHA-256):**
+  - `sims-host.aarch64`: `4.57 MiB` stripped (`GLIBC_2.34 <= 2.36`, `0` Wasmtime, `0` unguarded LSE) — `130c2f32...`
+  - `libsims_guest.so`: `32.66 MiB` ELF (`.text = 22.54 MiB <= 25.00 MiB`, `0` LSE, `GLIBC_2.29`, strictly `5` exports, `hooks_available = 0x0`) — `ed505203...`
+  - `thesims-rk3326-portmaster.zip`: `1.91 MiB` (copyright-free, `bash -n` + `CR=0`) — `4c3e285a...`
+- **Real-Hardware Session (`230.27 s`, `2,367` presented frames, `0` crashes, `0` traps, clean exit `0`):**
+  - **Warm-Boot Restore:** `LZ4-v2` `warmboot.snap` (`61.54 MiB -> 101.25 MiB` RAM, `2` threads, `tid=1 @ 0x00604a20`) restored in **`4.93 s`** (`pre-entry ready in 5.75 s`, `RSS = 217.9 MiB`); refreshed on exit (`76.92 MiB LZ4 / 195.57 MiB raw = 2.54x`, `126.11 MiB` RAM) in **`4.28 s`**.
+  - **Memory & Thermals:** `RSS = 217.9 -> 435.7 MiB` (peak well under 1 GB), `ZRAM = 5 MiB`, temp `56°C -> 62°C` at `1296 MHz` sustained (zero throttling).
+  - **Audio:** `44100 Hz` ALSA playback 100% enabled (`4,180` `mix_audio` calls, `3,573.2 ms` = **`1.6%` of wall**).
+  - **FPS by Phase (`hooks_available = 0x0`, ZERO hooks):**
+    - Neighborhood steady-state: **`33.7 FPS`**
+    - Live Lot steady-state: **`22.2–31.0 FPS`** (`24.8, 31.0, 22.2, 22.8, 26.2, 27.2, 27.8 FPS`)
+    - Heavy Lot loading / ExpansionPack7 streaming (`64.11 MiB` reads) & heavy panning: **`5.6–17.6 FPS`** (`0.0–1.0 FPS` during multi-second Lot load screens)
+    - Overall 230 s session average (including load pauses): `10.28 FPS` (`97.3 ms/f`: Guest `67.4 ms/f` = `69.2%`, Host API `29.1 ms/f` = `29.9%`, Wait `0.8 ms/f` = `0.8%`).
+- **Actionable Post-`M5` Bottleneck Diagnosis (From Real RG351MP `sims.log`):**
+  1. **Unwired Inline Win32 IAT Shims (Bucket 1A):** `EnterCriticalSection` (`1.74M` calls, `4.12 s`), `LeaveCriticalSection` (`1.74M`, `3.39 s`), `InterlockedExchange` (`1.60M`, `2.00 s`), `OffsetRect` (`829k`, `1.80 s`), `InterlockedIncrement`/`Decrement` (`952k`, `0.98 s`), `SetRect`/`IntersectRect` (`246k`, `0.64 s`) = **~7.1M host FFI crossings (`12.9+ s`)** eliminable with inline LLVM IR / C IAT shims.
+  2. **Neighborhood-Only PGO Coverage Gap:** Pass 1 PGO only trained on headless Neighborhood (`5,344` functions), leaving live-Lot-only hot functions (`0x004017cd` `15.5%`, `0x005bed31` `11.1%`, `0x005b8e8c`/`f0` `21.2%`, `0x004c9e79` `6.2%`, `0x00633e62`/`6d` `9.2%`, `0x00634fa0`/`eb7` `5.6%`, `0x00638160`/`9f` `7.7%`) at `minsize optsize` instead of `-O2` + ThinLTO + PGO.
+  3. **Unwired Bucket 1A/1C Architectural & NEON Bridges (`hooks_available = 0x0`):** `SmoothPan` (`0x004a8d7c`), `Pan-LOD` (`0x004ad3ba`/`0x005a0457`), `MP3Decode` (`0x0062f56b` `symphonia`), and the primary RGB565/Iso NEON compositors (Bucket 1C) are not wired yet — combining them with the register-pinned LLVM IR backend + live-Lot PGO is the clear path to surpass C-backend Build #5 across every scene.

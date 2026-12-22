@@ -1,5 +1,5 @@
 #!/bin/bash
-# PortMaster Launch Script for The Sims: Complete Collection (RK3326 Native ARM64 C-Backend)
+# PortMaster Launch Script for The Sims: Complete Collection (RK3326 Native LLVM IR)
 # Supported devices: R36S, R36H, BattleXP G350, RG351MP (Cortex-A35 ARMv8.0-A, Mali-G31, 1 GB RAM)
 # Supported CFWs: dArkOSen, ArkOS, AmberELEC, ROCKNIX, KNULLI, MuOS
 
@@ -10,7 +10,7 @@ LOG_FILE="$GAMEDIR/sims.log"
 if [ -d "$GAMEDIR" ]; then
     mkdir -p "$GAMEDIR/saves"
     exec > "$LOG_FILE" 2>&1
-    echo "=== The Sims: Complete Collection (RK3326 Native C-Backend) ==="
+    echo "=== The Sims: Complete Collection (RK3326 Native LLVM IR) ==="
     echo "Date: $(date)"
 fi
 
@@ -63,7 +63,7 @@ fi
 
 if [ ! -f "$GUEST_SO" ]; then
     echo "Missing user-compiled guest library: $GUEST_SO"
-    echo "Compile libsims_guest.so from your own Sims.exe/gimex.dll/ijl10.dll using recomp_c"
+    echo "Compile libsims_guest.so from your own Sims.exe/gimex.dll/ijl10.dll using sims-compile / tools/build_pgo.sh"
     echo "and copy it to $GUEST_SO"
     sleep 5
     exit 1
@@ -225,7 +225,7 @@ echo "CFW=${CFW_NAME:-unknown} kernel=$(uname -sr)"
 echo "MemAvailable=$(grep MemAvailable /proc/meminfo 2>/dev/null | tr -s ' ' | cut -d' ' -f2-)"
 log_rk3326_telemetry "start"
 echo "SDL_VIDEODRIVER=$SDL_VIDEODRIVER SDL_AUDIODRIVER=$SDL_AUDIODRIVER"
-echo "Launching The Sims: Complete Collection (RK3326 Native C-Backend)..."
+echo "Launching The Sims: Complete Collection (RK3326 Native LLVM IR)..."
 
 "$HOST_BIN" \
     --guest "$GUEST_SO" \

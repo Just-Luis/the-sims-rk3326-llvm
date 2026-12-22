@@ -21,7 +21,7 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M0`–`M4` (`DONE`)** -> **`M5` (`NEXT` — RG351MP real-hardware benchmark & PortMaster release)**.
+- **Current Milestone:** **`M0`–`M5` (`DONE`)** — Pure register-pinned LLVM 16 IR + ThinLTO + PGO port proven end-to-end on real RG351MP hardware (`hooks_available = 0x0`). Optional **`M6`** (Post-`M5` Bucket 1A/1C bridges + inline IAT shims + live-Lot PGO) ready if requested.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
@@ -55,9 +55,10 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (`M5`)
+## 4. Next Steps (Optional Post-`M5` / `M6` Performance Pass)
 
-1. **`M5` — RG351MP Real-Hardware Benchmark & PortMaster Release:**
-   - Start `sims-arm64`, package `/srv/sims-cache/target/release/sims-host` + `/srv/sims-cache/llvm-m4-pgo/libsims_guest.so` via `tools/package_portmaster.sh` (verify Unix LF + `bash -n`, `WASMTIME_REFS = 0`, `44100 Hz` audio enabled).
-   - Download verified binaries to Windows, stage to `C:\Users\luisd\Documents\The Sims - rk3326\dist\` (and `E:\ports\thesims\` if mounted) via atomic `.tmp` + `os.fsync` + read-back SHA-256, and remind user to Safely Eject `E:`.
-   - Record RG351MP `sims.log` numbers in `docs/FINDINGS.md`, update all docs, commit & push, and confirm `sims-arm64` `TERMINATED`.
+All core milestones **`M0`–`M5` are `DONE`**. Real RG351MP hardware verification (`230.27 s`, `0` crashes, `4.93 s` warm-boot restore, `33.7 FPS` Neighborhood, `22.2–31.0 FPS` live Lot with `hooks_available = 0x0`) confirmed three high-ROI post-`M5` wins documented in `docs/FINDINGS.md` & `docs/POST_M4_HOOK_CATALOG.md`:
+
+1. **Bucket 1A Inline Win32 IAT Shims & Architectural Bridges:** Inline the 16 hot `Rect*`/`Interlocked*`/`CriticalSection` IAT slots (eliminating `~7.1M` host FFI crossings / `12.9+ s`) + wire `SmoothPan` (`0x004a8d7c`), `Pan-LOD` (`0x004ad3ba`/`0x005a0457`), and `symphonia` `MP3Decode` (`0x0062f56b`).
+2. **Live-Lot PGO Profile Coverage:** Extend `tools/build_pgo.sh` to include live-Lot execution (or promote RG351MP hot Lot VAs) so live-Lot functions compile at full `-O2` + ThinLTO + PGO instead of `minsize optsize`.
+3. **Selective Bucket 1C ARM64 NEON Kernels:** Port only the proven NEON pixel/z-mask compositors (`0x00499b54`, `0x0049911a`, `0x00498830`, `0x004ba492`, `0x00606395`, 5 iso z-mask spans) gated behind `cpu->hook_mask`.
