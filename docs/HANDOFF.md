@@ -55,9 +55,9 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (RG351MP `M6` Hardware Benchmark)
+## 4. Next Steps (Optional `M7` Live-Lot `-O2` / Rendering Pass)
 
-All planned milestones **`M0`–`M6` are `DONE`** and `M6` `libsims_guest.so` (`976865e9...`, `.text = 24.44 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`) is atomically staged to `dist/` and `E:\ports\thesims\`:
+All planned milestones **`M0`–`M6` are `DONE`** and verified on real RG351MP hardware (`M6`: `51.5 FPS` Neighborhood `+52.8%`, `34.1–37.7 FPS` live Lot peak, `15.24 FPS` session avg `+48.2%`, Host API `-59.5%`, `MP3Decode ok=279 fb=0`, `0` crashes). Optional next steps if further live-Lot/panning FPS is desired:
 
-1. Safely eject `E:`, boot *The Sims* on the RG351MP, test Neighborhood, live Lot, Right-Stick SmoothPan + Pan-LOD, and `44100 Hz` `symphonia` MP3 audio.
-2. Bring back `E:\ports\thesims\sims.log` to record the `M6` real-hardware FPS comparison against `M5` (`hooks=0x0`) and legacy C-backend Build #5.
+1. **Global `-O2` (Drop `minsize optsize` on Live-Lot Functions):** Because `M6`'s PGO profile only ran headless Neighborhood, ~20k live-Lot functions still compiled with `minsize optsize`; per user override on `.text` size, building Pass 2 without `--pgo-hot-funcs` (`~28–30 MiB` `.text`) will immediately promote every live-Lot SPR2, isometric, and AI function to full `-O2` + ThinLTO for direct RG351MP A/B testing.
+2. **Remaining Host Hotspots (`sims.log`):** `D3DDevice_DrawIndexedPrimitive` (`9.81 s`, `4.81 ms/f`) and `Surface_Blt` (`5.26 s`, `2.58 ms/f`), plus lowercase `kernel32.dll!InterlockedExchange`/`Decrement` & `user32.dll!InflateRect` (`1.61 s` combined).

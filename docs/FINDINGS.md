@@ -171,3 +171,11 @@ caller_regsfirst_8:
     - `symphonia` `MP3Decode`: **`ok=59, fb=0, 1.59 ms (0.01 ms/frame)`**.
     - `EnterCriticalSection` host FFI calls: dropped to **`1`** (contended only); `LeaveCriticalSection`, `OffsetRect`, `SetRect`, `IntersectRect` eliminated from Top 25 Win32 APIs.
   - **Staged SHA-256 (`libsims_guest.so`, `35 MiB` ELF):** `976865e9efe54a75ede80cc0dca62b5ee49a95481b91369b8d9599cb54ae9523` (atomically staged to `dist/` and `E:\ports\thesims\` with `os.fsync` + read-back verification).
+- **RG351MP Real-Hardware Benchmark (`E:\ports\thesims\sims.log`, `2026-12-22`, `133.83 s`, `2,039` frames, `hooks_available = 0x3fb`, `0` crashes, `0` traps, exit `0`):**
+  - **Warm-Boot Restore:** `LZ4-v2` `warmboot.snap` (`57.38 MiB -> 98.81 MiB` RAM) restored in **`4.59 s`** (`pre-entry ready in 5.42 s`, `RSS = 201.5 -> 304.8 MiB`, `temp = 59°C` @ `1296 MHz` sustained).
+  - **`symphonia` `MP3Decode`:** **`ok=279, nonzero=239, fb=0, 76.45 ms (0.04 ms/frame)`**; `44100 Hz` ALSA `mix_audio` = `1.1%` of wall (down from `1.6%`).
+  - **`M5` (`hooks=0x0`) vs. `M6` (`hooks=0x3fb`) on RG351MP:**
+    - Neighborhood steady-state: **`33.7 FPS -> 51.5 FPS`** (**`+52.8%`**)
+    - Live Lot peak steady-state: **`31.0 FPS -> 37.7 FPS`** (`37.7, 34.1, 36.1 FPS`, **`+21.6%`**)
+    - Overall session average (incl. load screens & heavy panning): **`10.28 FPS (97.3 ms/f) -> 15.24 FPS (65.6 ms/f)`** (**`+48.2%` FPS**: Guest `67.4 -> 53.8 ms/f` `-20.2%`, Host API `29.1 -> 11.8 ms/f` **`-59.5%`**)
+    - Remaining live-Lot dips (`4.2–16.0 FPS`): `Guest C + dispatch` is now `81.9%` (`53.8 ms/f`) because ~20k non-Neighborhood functions (including most live-Lot SPR2/isometric/AI code) still compiled with `minsize optsize` under Neighborhood-only PGO, plus `D3DDevice_DrawIndexedPrimitive` (`9.81 s`, `4.81 ms/f`) and `Surface_Blt` (`5.26 s`, `2.58 ms/f`).
