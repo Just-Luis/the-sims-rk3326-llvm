@@ -442,6 +442,9 @@ fn run_interactive_sdl(
     if rc != 0 {
         bail!("SDL_Init failed: {}", sdl.last_error());
     }
+    // Re-install our async-signal-safe crash handler AFTER SDL_Init so libSDL2's signal
+    // handler does not intercept SIGSEGV and mask the original faulting PC/si_addr.
+    crash::install_signal_handlers();
 
     let res = (|| -> Result<()> {
         let filter_mode = FilterMode::parse(&args.filter);

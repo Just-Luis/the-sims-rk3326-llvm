@@ -92,14 +92,35 @@ pub fn lower_function(
     let mut resume_points: Vec<(u32, u16)> = Vec::new();
     let mut next_resume_id: u16 = 1;
 
+    // Collect mid-function hook jump targets (e.g. SmoothPan `0x004a8d72`) that may sit
+    // inside a basic block so we split the block and emit a valid `%bb_XXXXXXXX` label.
+    let mut mid_targets: HashSet<u32> = HashSet::new();
+    if let Some(p) = plan {
+        for mh in p.mid_hooks {
+            if !block_index.contains_key(&mh.target)
+                && blocks
+                    .iter()
+                    .any(|blk| blk.insns.iter().any(|i| i.va == mh.target))
+            {
+                mid_targets.insert(mh.target);
+            }
+        }
+    }
+
     for block in blocks {
         b.label(&format!("bb_{:08x}", block.va));
         for insn in &block.insns {
+            if insn.va != block.va && mid_targets.contains(&insn.va) {
+                if !b.terminated {
+                    b.line(&format!("br label %bb_{:08x}", insn.va));
+                }
+                b.label(&format!("bb_{:08x}", insn.va));
+            }
             if b.terminated {
                 break;
             }
             if let Some(mh) = plan.and_then(|p| p.mid_at(insn.va)) {
-                if block_index.contains_key(&mh.target) {
+                if block_index.contains_key(&mh.target) || mid_targets.contains(&mh.target) {
                     ctx.used_mid_hooks.insert(mh.helper);
                     emit_mid_hook_guard(&mut b, mh);
                 }
