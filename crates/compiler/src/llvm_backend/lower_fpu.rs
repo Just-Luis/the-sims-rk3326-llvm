@@ -13,7 +13,7 @@
 use crate::llvm_backend::abi;
 use crate::llvm_backend::flags;
 use crate::llvm_backend::ir::FnBuilder;
-use crate::x86::types::{Insn, Operand};
+use crate::x86::types::{Insn, MemOp, Operand};
 
 /// Lower a single `Mnem::Fpu` instruction (`esc = 0xD8..=0xDF`, memory or register form).
 pub fn lower_fpu_insn(b: &mut FnBuilder, insn: &Insn) {
@@ -38,7 +38,7 @@ pub fn lower_fpu_insn(b: &mut FnBuilder, insn: &Insn) {
         let esc = ((raw >> 8) & 0xff) as u8;
         let reg_field = (modrm >> 3) & 7;
         let ea = b.emit_ea(m);
-        lower_fpu_mem(b, esc, reg_field, &ea, va);
+        lower_fpu_mem(b, esc, reg_field, m, &ea, va);
     } else {
         b.emit_trap(abi::TRAP_UNREACHABLE, va);
     }
@@ -269,25 +269,29 @@ fn fpu_fisttp(b: &mut FnBuilder, size: u8, ea: &str) {
 
 // --- Memory forms (`modrm < 0xC0`) ---------------------------------------
 
-fn lower_fpu_mem(b: &mut FnBuilder, esc: u8, reg_field: u8, ea: &str, va: u32) {
+fn lower_fpu_mem(b: &mut FnBuilder, esc: u8, reg_field: u8, m: &MemOp, ea: &str, va: u32) {
     match esc {
         // Arithmetic / compare rows: memory width follows the escape byte.
         0xD8 => {
-            let rhs = b.load_mem_f32(ea, va);
+            let meta = b.mem_load_meta(m, 4);
+            let rhs = b.load_mem_f32_meta(ea, va, meta);
             fpu_mem_arith(b, reg_field, &rhs);
         }
         0xDC => {
-            let rhs = b.load_mem_f64(ea, va);
+            let meta = b.mem_load_meta(m, 8);
+            let rhs = b.load_mem_f64_meta(ea, va, meta);
             fpu_mem_arith(b, reg_field, &rhs);
         }
         0xDA => {
-            let raw = b.load_mem(ea, 4, va);
+            let meta = b.mem_load_meta(m, 4);
+            let raw = b.load_mem_meta(ea, 4, va, meta);
             let rhs = b.tmp();
             b.line(&format!("{rhs} = sitofp i32 {raw} to double"));
             fpu_mem_arith(b, reg_field, &rhs);
         }
         0xDE => {
-            let raw = b.load_mem(ea, 2, va);
+            let meta = b.mem_load_meta(m, 2);
+            let raw = b.load_mem_meta(ea, 2, va, meta);
             let rhs = b.tmp();
             b.line(&format!("{rhs} = sitofp i16 {raw} to double"));
             fpu_mem_arith(b, reg_field, &rhs);
@@ -295,7 +299,8 @@ fn lower_fpu_mem(b: &mut FnBuilder, esc: u8, reg_field: u8, ea: &str, va: u32) {
         0xD9 => match reg_field {
             0 => {
                 // FLD m32
-                let v = b.load_mem_f32(ea, va);
+                let meta = b.mem_load_meta(m, 4);
+                let v = b.load_mem_f32_meta(ea, va, meta);
                 fpu_push(b, &v);
             }
             2 => {
@@ -389,7 +394,8 @@ fn lower_fpu_mem(b: &mut FnBuilder, esc: u8, reg_field: u8, ea: &str, va: u32) {
         0xDD => match reg_field {
             0 => {
                 // FLD m64
-                let v = b.load_mem_f64(ea, va);
+                let meta = b.mem_load_meta(m, 8);
+                let v = b.load_mem_f64_meta(ea, va, meta);
                 fpu_push(b, &v);
             }
             1 => fpu_fisttp(b, 8, ea),

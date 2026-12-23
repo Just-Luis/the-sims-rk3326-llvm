@@ -217,6 +217,25 @@ pub fn emit_llvm_project(
     })
     .to_string();
 
+    // Collect read-only PE section ranges (readable, non-writable: `.rdata`, `.text`) for `!invariant.load !0`.
+    let mut ro_ranges: Vec<(u32, u32)> = Vec::new();
+    for sec in &info.sections {
+        if (sec.characteristics & 0xC000_0000) == 0x4000_0000 && sec.virtual_size > 0 {
+            let start = base.wrapping_add(sec.rva);
+            let end = start.saturating_add(sec.virtual_size);
+            ro_ranges.push((start, end));
+        }
+    }
+    for (mbase, minfo) in modules {
+        for sec in &minfo.sections {
+            if (sec.characteristics & 0xC000_0000) == 0x4000_0000 && sec.virtual_size > 0 {
+                let start = mbase.wrapping_add(sec.rva);
+                let end = start.saturating_add(sec.virtual_size);
+                ro_ranges.push((start, end));
+            }
+        }
+    }
+
     emit_from_discovered_with_hooks(
         entry_va,
         &funcs,
@@ -224,6 +243,7 @@ pub fn emit_llvm_project(
         &iat_shims,
         &shim_api_entries,
         &hook_plans,
+        &ro_ranges,
         hooks_available,
         iat_idx,
         &metadata_json,
@@ -251,6 +271,7 @@ pub fn emit_from_discovered(
         &empty_shims,
         &[],
         &empty_plans,
+        &[],
         0,
         iat_count,
         metadata_json,
@@ -268,6 +289,7 @@ pub fn emit_from_discovered_with_hooks(
     iat_shims: &HashMap<u32, abi::InlineApi>,
     shim_api_entries: &[(u32, u8)],
     hook_plans: &HashMap<u32, hooks::HookPlan>,
+    ro_ranges: &[(u32, u32)],
     hooks_available: u32,
     iat_count: u32,
     metadata_json: &str,
@@ -296,6 +318,7 @@ pub fn emit_from_discovered_with_hooks(
             iat_by_va,
             iat_shims,
             hook_plans,
+            ro_ranges,
             checked_memory: config.checked_memory,
             sync_flags_at_boundary: config.sync_flags_at_boundary,
             minsize: config.pgo_profile_path.is_none() && !config.pgo_generate,
@@ -336,9 +359,12 @@ pub fn emit_from_discovered_with_hooks(
             &ctx.used_whole_hooks,
             &ctx.used_mid_hooks,
         );
-        let mut full_ir = String::with_capacity(header.len() + body.len());
+        let mut full_ir = String::with_capacity(
+            header.len() + body.len() + ir::SHARD_METADATA_FOOTER.len(),
+        );
         full_ir.push_str(&header);
         full_ir.push_str(&body);
+        full_ir.push_str(ir::SHARD_METADATA_FOOTER);
 
         let shard_name = format!("shard_{shard_idx:02}.ll");
         shard_names.push(shard_name.clone());

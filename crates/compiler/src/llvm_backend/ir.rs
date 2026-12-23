@@ -159,6 +159,9 @@ pub fn op_width(op: &Operand) -> u8 {
     }
 }
 
+/// Per-shard LLVM 16 metadata footer for read-only `.rdata` `!invariant.load`.
+pub const SHARD_METADATA_FOOTER: &str = "\n!0 = !{}\n";
+
 /// Per-function LLVM 16 IR builder using entry-block `alloca`s promoted by `mem2reg`/`SROA`.
 pub struct FnBuilder {
     pub out: String,
@@ -167,6 +170,8 @@ pub struct FnBuilder {
     pub checked_memory: bool,
     pub sync_flags_at_boundary: bool,
     pub terminated: bool,
+    /// Read-only PE section VA ranges `(start, end)` eligible for `!invariant.load !0`.
+    pub ro_ranges: Vec<(u32, u32)>,
 }
 
 impl FnBuilder {
@@ -178,7 +183,24 @@ impl FnBuilder {
             checked_memory,
             sync_flags_at_boundary,
             terminated: false,
+            ro_ranges: Vec::new(),
         }
+    }
+
+    /// Returns `", !invariant.load !0"` for direct constant-address loads from immutable PE
+    /// read-only sections (`.rdata`, `.text`), enabling LLVM LICM and constant hoisting.
+    pub fn mem_load_meta(&self, m: &MemOp, size: u8) -> &'static str {
+        if m.base < 0 && m.index < 0 && !m.fs {
+            let va = m.disp as u32;
+            if self
+                .ro_ranges
+                .iter()
+                .any(|&(s, e)| va >= s && va.saturating_add(u32::from(size)) <= e)
+            {
+                return ", !invariant.load !0";
+            }
+        }
+        ""
     }
 
     pub fn tmp(&mut self) -> String {
@@ -561,10 +583,14 @@ impl FnBuilder {
     }
 
     pub fn load_mem(&mut self, va: &str, size: u8, insn_va: u32) -> String {
+        self.load_mem_meta(va, size, insn_va, "")
+    }
+
+    pub fn load_mem_meta(&mut self, va: &str, size: u8, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, u32::from(size), insn_va);
         let ty = int_ty(size);
         let v = self.tmp();
-        self.line(&format!("{v} = load {ty}, ptr {p}, align 1"));
+        self.line(&format!("{v} = load {ty}, ptr {p}, align 1{meta}"));
         v
     }
 
@@ -587,18 +613,26 @@ impl FnBuilder {
     }
 
     pub fn load_mem_f32(&mut self, va: &str, insn_va: u32) -> String {
+        self.load_mem_f32_meta(va, insn_va, "")
+    }
+
+    pub fn load_mem_f32_meta(&mut self, va: &str, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, 4, insn_va);
         let f = self.tmp();
         let d = self.tmp();
-        self.line(&format!("{f} = load float, ptr {p}, align 1"));
+        self.line(&format!("{f} = load float, ptr {p}, align 1{meta}"));
         self.line(&format!("{d} = fpext float {f} to double"));
         d
     }
 
     pub fn load_mem_f64(&mut self, va: &str, insn_va: u32) -> String {
+        self.load_mem_f64_meta(va, insn_va, "")
+    }
+
+    pub fn load_mem_f64_meta(&mut self, va: &str, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, 8, insn_va);
         let d = self.tmp();
-        self.line(&format!("{d} = load double, ptr {p}, align 1"));
+        self.line(&format!("{d} = load double, ptr {p}, align 1{meta}"));
         d
     }
 
@@ -621,7 +655,8 @@ impl FnBuilder {
             Operand::Reg { r, size: rsize } => self.read_reg(*r, *rsize),
             Operand::Mem(m) => {
                 let ea = self.emit_ea(m);
-                self.load_mem(&ea, size, insn_va)
+                let meta = self.mem_load_meta(m, size);
+                self.load_mem_meta(&ea, size, insn_va, meta)
             }
             Operand::Imm(imm) => match size {
                 1 => format!("{}", *imm as i8),
