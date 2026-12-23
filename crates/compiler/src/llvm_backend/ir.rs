@@ -159,6 +159,14 @@ pub fn op_width(op: &Operand) -> u8 {
     }
 }
 
+/// Per-shard LLVM 16 metadata footer for `.rdata` `!invariant.load` and provably non-escaping stack TBAA.
+pub const SHARD_METADATA_FOOTER: &str = "\n!0 = !{}\n\
+!1 = !{!\"sims_guest_ram\"}\n\
+!2 = !{!\"sims_stack\", !1, i64 0}\n\
+!3 = !{!\"sims_nonstack\", !1, i64 0}\n\
+!4 = !{!2, !2, i64 0}\n\
+!5 = !{!3, !3, i64 0}\n";
+
 /// Per-function LLVM 16 IR builder using entry-block `alloca`s promoted by `mem2reg`/`SROA`.
 pub struct FnBuilder {
     pub out: String,
@@ -167,6 +175,12 @@ pub struct FnBuilder {
     pub checked_memory: bool,
     pub sync_flags_at_boundary: bool,
     pub terminated: bool,
+    /// Read-only PE section VA ranges `(start, end)` eligible for `!invariant.load !0`.
+    pub ro_ranges: Vec<(u32, u32)>,
+    /// True when `esp` never escapes this leaf function, allowing disjoint stack/non-stack TBAA.
+    pub stack_disjoint: bool,
+    /// Optional static-depth x87 FPU SSA state (`Some(depth)` while lowering in SSA mode).
+    pub fpu_ssa_depth: Option<i8>,
 }
 
 impl FnBuilder {
@@ -178,6 +192,42 @@ impl FnBuilder {
             checked_memory,
             sync_flags_at_boundary,
             terminated: false,
+            ro_ranges: Vec::new(),
+            stack_disjoint: false,
+            fpu_ssa_depth: None,
+        }
+    }
+
+    pub fn mem_load_meta(&self, m: &MemOp, size: u8) -> &'static str {
+        let is_ro = m.base < 0
+            && m.index < 0
+            && !m.fs
+            && self.ro_ranges.iter().any(|&(s, e)| {
+                let va = m.disp as u32;
+                va >= s && va.saturating_add(u32::from(size)) <= e
+            });
+        if is_ro {
+            return if self.stack_disjoint {
+                ", !invariant.load !0, !tbaa !5"
+            } else {
+                ", !invariant.load !0"
+            };
+        }
+        self.mem_store_meta(m)
+    }
+
+    pub fn mem_store_meta(&self, m: &MemOp) -> &'static str {
+        if !self.stack_disjoint || m.fs {
+            return "";
+        }
+        let esp = abi::ESP as i8;
+        let ebp = abi::EBP as i8;
+        if m.base == esp && m.index < 0 {
+            ", !tbaa !4"
+        } else if m.base != esp && m.base != ebp && m.index != esp && m.index != ebp {
+            ", !tbaa !5"
+        } else {
+            ""
         }
     }
 
@@ -214,8 +264,16 @@ impl FnBuilder {
         needs_df_from_cpu: bool,
         has_entry_sp: bool,
         minsize: bool,
+        use_fpu_ssa: bool,
     ) {
-        let attrs = if minsize { " minsize optsize" } else { "" };
+        // Isolate `fn_00436af7` from `-O3` aggressive transforms (triggered M7 RG351MP SIGSEGV).
+        let attrs = if entry_va == 0x0043_6af7 {
+            " noinline optnone"
+        } else if minsize {
+            " minsize optsize"
+        } else {
+            ""
+        };
         let _ = writeln!(
             self.out,
             "define dso_local hidden fastcc %GuestState @fn_{entry_va:08x}({}){attrs} {{",
@@ -228,6 +286,11 @@ impl FnBuilder {
         }
         if has_entry_sp {
             self.line("%entry_sp = alloca i32, align 4");
+        }
+        if use_fpu_ssa {
+            for s in 0..8 {
+                self.line(&format!("%fp.{s} = alloca double, align 8"));
+            }
         }
         // Native SSA flag slots (dead flags eliminated completely by DCE)
         self.line("%fl.cf = alloca i1, align 1");
@@ -293,7 +356,7 @@ impl FnBuilder {
 
     /// Emit function signature, entry `alloca`s, register unpacking, and jump to entry block.
     pub fn begin_function(&mut self, entry_va: u32, needs_df_from_cpu: bool) {
-        self.begin_function_entry(entry_va, needs_df_from_cpu, false, false);
+        self.begin_function_entry(entry_va, needs_df_from_cpu, false, false, false);
         self.line(&format!("br label %bb_{entry_va:08x}"));
         self.terminated = true;
     }
@@ -561,17 +624,25 @@ impl FnBuilder {
     }
 
     pub fn load_mem(&mut self, va: &str, size: u8, insn_va: u32) -> String {
+        self.load_mem_meta(va, size, insn_va, "")
+    }
+
+    pub fn load_mem_meta(&mut self, va: &str, size: u8, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, u32::from(size), insn_va);
         let ty = int_ty(size);
         let v = self.tmp();
-        self.line(&format!("{v} = load {ty}, ptr {p}, align 1"));
+        self.line(&format!("{v} = load {ty}, ptr {p}, align 1{meta}"));
         v
     }
 
     pub fn store_mem(&mut self, va: &str, size: u8, val: &str, insn_va: u32) {
+        self.store_mem_meta(va, size, val, insn_va, "");
+    }
+
+    pub fn store_mem_meta(&mut self, va: &str, size: u8, val: &str, insn_va: u32, meta: &str) {
         let p = self.mem_ptr(va, u32::from(size), insn_va);
         let ty = int_ty(size);
-        self.line(&format!("store {ty} {val}, ptr {p}, align 1"));
+        self.line(&format!("store {ty} {val}, ptr {p}, align 1{meta}"));
     }
 
     pub fn load_mem_i64(&mut self, va: &str, insn_va: u32) -> String {
@@ -587,31 +658,47 @@ impl FnBuilder {
     }
 
     pub fn load_mem_f32(&mut self, va: &str, insn_va: u32) -> String {
+        self.load_mem_f32_meta(va, insn_va, "")
+    }
+
+    pub fn load_mem_f32_meta(&mut self, va: &str, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, 4, insn_va);
         let f = self.tmp();
         let d = self.tmp();
-        self.line(&format!("{f} = load float, ptr {p}, align 1"));
+        self.line(&format!("{f} = load float, ptr {p}, align 1{meta}"));
         self.line(&format!("{d} = fpext float {f} to double"));
         d
     }
 
     pub fn load_mem_f64(&mut self, va: &str, insn_va: u32) -> String {
+        self.load_mem_f64_meta(va, insn_va, "")
+    }
+
+    pub fn load_mem_f64_meta(&mut self, va: &str, insn_va: u32, meta: &str) -> String {
         let p = self.mem_ptr(va, 8, insn_va);
         let d = self.tmp();
-        self.line(&format!("{d} = load double, ptr {p}, align 1"));
+        self.line(&format!("{d} = load double, ptr {p}, align 1{meta}"));
         d
     }
 
     pub fn store_mem_f32(&mut self, va: &str, val_f64: &str, insn_va: u32) {
+        self.store_mem_f32_meta(va, val_f64, insn_va, "");
+    }
+
+    pub fn store_mem_f32_meta(&mut self, va: &str, val_f64: &str, insn_va: u32, meta: &str) {
         let p = self.mem_ptr(va, 4, insn_va);
         let f = self.tmp();
         self.line(&format!("{f} = fptrunc double {val_f64} to float"));
-        self.line(&format!("store float {f}, ptr {p}, align 1"));
+        self.line(&format!("store float {f}, ptr {p}, align 1{meta}"));
     }
 
     pub fn store_mem_f64(&mut self, va: &str, val_f64: &str, insn_va: u32) {
+        self.store_mem_f64_meta(va, val_f64, insn_va, "");
+    }
+
+    pub fn store_mem_f64_meta(&mut self, va: &str, val_f64: &str, insn_va: u32, meta: &str) {
         let p = self.mem_ptr(va, 8, insn_va);
-        self.line(&format!("store double {val_f64}, ptr {p}, align 1"));
+        self.line(&format!("store double {val_f64}, ptr {p}, align 1{meta}"));
     }
 
     // --- Generic operand read/write ---
@@ -621,7 +708,8 @@ impl FnBuilder {
             Operand::Reg { r, size: rsize } => self.read_reg(*r, *rsize),
             Operand::Mem(m) => {
                 let ea = self.emit_ea(m);
-                self.load_mem(&ea, size, insn_va)
+                let meta = self.mem_load_meta(m, size);
+                self.load_mem_meta(&ea, size, insn_va, meta)
             }
             Operand::Imm(imm) => match size {
                 1 => format!("{}", *imm as i8),
@@ -638,7 +726,8 @@ impl FnBuilder {
             Operand::Reg { r, size: rsize } => self.write_reg(*r, *rsize, val),
             Operand::Mem(m) => {
                 let ea = self.emit_ea(m);
-                self.store_mem(&ea, size, val, insn_va);
+                let meta = self.mem_store_meta(m);
+                self.store_mem_meta(&ea, size, val, insn_va, meta);
             }
             _ => panic!("cannot write to non-lvalue operand {op:?}"),
         }
@@ -651,12 +740,14 @@ impl FnBuilder {
         let next = self.tmp();
         self.line(&format!("{next} = sub i32 {esp}, 4"));
         self.store_reg32(abi::ESP, &next);
-        self.store_mem(&next, 4, val, insn_va);
+        let meta = if self.stack_disjoint { ", !tbaa !4" } else { "" };
+        self.store_mem_meta(&next, 4, val, insn_va, meta);
     }
 
     pub fn pop32(&mut self, insn_va: u32) -> String {
         let esp = self.load_reg32(abi::ESP);
-        let val = self.load_mem(&esp, 4, insn_va);
+        let meta = if self.stack_disjoint { ", !tbaa !4" } else { "" };
+        let val = self.load_mem_meta(&esp, 4, insn_va, meta);
         let next = self.tmp();
         self.line(&format!("{next} = add i32 {esp}, 4"));
         self.store_reg32(abi::ESP, &next);
@@ -668,12 +759,14 @@ impl FnBuilder {
         let next = self.tmp();
         self.line(&format!("{next} = sub i32 {esp}, 2"));
         self.store_reg32(abi::ESP, &next);
-        self.store_mem(&next, 2, val, insn_va);
+        let meta = if self.stack_disjoint { ", !tbaa !4" } else { "" };
+        self.store_mem_meta(&next, 2, val, insn_va, meta);
     }
 
     pub fn pop16(&mut self, insn_va: u32) -> String {
         let esp = self.load_reg32(abi::ESP);
-        let val = self.load_mem(&esp, 2, insn_va);
+        let meta = if self.stack_disjoint { ", !tbaa !4" } else { "" };
+        let val = self.load_mem_meta(&esp, 2, insn_va, meta);
         let next = self.tmp();
         self.line(&format!("{next} = add i32 {esp}, 2"));
         self.store_reg32(abi::ESP, &next);

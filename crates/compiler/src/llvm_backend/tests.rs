@@ -1042,6 +1042,7 @@ fn m6_inline_iat_shims_and_bucket1_hooks() {
         &iat_shims,
         &shim_api_entries,
         &hook_plans,
+        &[],
         hooks_available,
         1,
         "{}",

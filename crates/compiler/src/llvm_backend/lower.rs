@@ -28,6 +28,8 @@ pub struct LowerCtx<'a> {
     pub iat_shims: &'a HashMap<u32, abi::InlineApi>,
     /// Maps FNV-1a-verified `Sims.exe` function entry VA -> Bucket #1 `HookPlan`.
     pub hook_plans: &'a HashMap<u32, HookPlan>,
+    /// Read-only PE section VA ranges `(start, end)` eligible for `!invariant.load !0`.
+    pub ro_ranges: &'a [(u32, u32)],
     pub checked_memory: bool,
     pub sync_flags_at_boundary: bool,
     /// Emit `minsize optsize` function attributes (used on non-PGO builds to keep `.text <= 25 MiB`).
@@ -75,6 +77,78 @@ fn function_uses_df(blocks: &[Block]) -> bool {
     })
 }
 
+/// Conservative check whether `ESP` (the stack pointer) might escape into another register
+/// or callee. When `false` (leaf function, no `lea` of `esp`/`ebp`, no copy of `esp` to another
+/// GPR, no string ops), `[esp+...]` and `push`/`pop` are provably disjoint from non-stack RAM.
+fn function_stack_escapes(blocks: &[Block]) -> bool {
+    let esp = abi::ESP;
+    let ebp = abi::EBP;
+    for blk in blocks {
+        for insn in &blk.insns {
+            match insn.mnem {
+                Mnem::Call
+                | Mnem::Movs
+                | Mnem::Stos
+                | Mnem::Lods
+                | Mnem::Scas
+                | Mnem::Cmps => return true,
+                Mnem::Lea => {
+                    if let Some(Operand::Mem(m)) = insn.ops.get(1) {
+                        if m.base == esp as i8
+                            || m.index == esp as i8
+                            || m.base == ebp as i8
+                            || m.index == ebp as i8
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Mnem::Xchg => {
+                    if insn
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
+                    {
+                        return true;
+                    }
+                }
+                Mnem::Add | Mnem::Sub | Mnem::And => {
+                    // Self-updates like `sub esp, 0x10` or `and esp, -16` do not escape `esp`.
+                    if insn
+                        .ops
+                        .get(1)
+                        .is_some_and(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
+                    {
+                        return true;
+                    }
+                }
+                Mnem::Push | Mnem::Pop | Mnem::Leave | Mnem::Ret | Mnem::Cmp | Mnem::Test => {
+                    // Pushing `esp` itself escapes it.
+                    if insn.mnem == Mnem::Push
+                        && insn
+                            .ops
+                            .first()
+                            .is_some_and(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
+                    {
+                        return true;
+                    }
+                }
+                _ => {
+                    // Any other instruction reading `esp` as a register operand conservatively escapes.
+                    if insn
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Emit complete LLVM 16 IR for a single discovered guest function.
 pub fn lower_function(
     entry_va: u32,
@@ -84,8 +158,21 @@ pub fn lower_function(
 ) -> LoweredFunction {
     let plan = ctx.hook_plans.get(&entry_va).copied();
     let has_calls = function_has_calls(blocks);
+    let fpu_ssa_depths = if plan.is_none() && !has_calls {
+        crate::llvm_backend::lower_fpu::analyze_fpu_ssa(entry_va, blocks, block_index)
+    } else {
+        None
+    };
     let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
-    b.begin_function_entry(entry_va, function_uses_df(blocks), has_calls, ctx.minsize);
+    b.ro_ranges = ctx.ro_ranges.to_vec();
+    b.stack_disjoint = !function_stack_escapes(blocks);
+    b.begin_function_entry(
+        entry_va,
+        function_uses_df(blocks),
+        has_calls,
+        ctx.minsize,
+        fpu_ssa_depths.is_some(),
+    );
     let entry_split = b.out.len();
     b.terminated = true;
 
@@ -108,6 +195,9 @@ pub fn lower_function(
     }
 
     for block in blocks {
+        b.fpu_ssa_depth = fpu_ssa_depths
+            .as_ref()
+            .and_then(|depths| depths.get(&block.va).copied());
         b.label(&format!("bb_{:08x}", block.va));
         for insn in &block.insns {
             if insn.va != block.va && mid_targets.contains(&insn.va) {
@@ -521,6 +611,7 @@ fn lower_insn(
             emit_post_call_check(b, va, ret_va, rid);
         }
         Mnem::Ret => {
+            crate::llvm_backend::lower_fpu::flush_fpu_ssa(b);
             let ret_addr = b.pop32(va);
             b.store_cpu_reg(abi::ACTUAL_RETURN, &ret_addr);
             if let Some(Operand::Imm(pop_bytes)) = insn.ops.first() {

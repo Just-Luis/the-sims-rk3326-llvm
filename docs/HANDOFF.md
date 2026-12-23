@@ -21,7 +21,7 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M0`–`M7` (`DONE`)** — Host `Surface_Blt` & `D3DDevice_DrawIndexedPrimitive` optimizations (`sims-host.aarch64`), `@rt_icall_fastcc` zero-spill C++ vtable dispatch, automated live-Lot + panning PGO (`--headless-script`), and global `-O3` ThinLTO + `--call-graph-profile-sort` (`libsims_guest.so`) verified & atomically staged to `dist/` and `E:\ports\thesims\`.
+- **Current Milestone:** **`M8` (`DOING` — Built, Headless-Verified & Staged for RG351MP):** Tier 1 (`1.2`–`1.3`: `SIMS_VSYNC="0"`, `SIMS_GPU_SMOOTH_PAN="1"`, `MADV_RANDOM` + pinned `.far` LRU `mmap` pool) & Tier 2 (`2.4`–`2.7`: zero-FFI `LCMapStringW`/`MultiByteToWideChar`/`WideCharToMultiByte` shims, global `-O3` + `--lto-O3` with `fn_00436af7` isolated `noinline optnone`, non-escaping stack TBAA, static-depth x87 FPU SSA promotion across `195` functions) verified & atomically staged to `dist/` and `E:\ports\thesims\`.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
@@ -55,12 +55,12 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (All Milestones `M0`–`M7b` Verified on RG351MP)
+## 4. Next Steps (`M8` Staged for RG351MP Hardware Verification)
 
-Both `M7b` binaries are verified on real RG351MP hardware (`472.98 s` / 7.9 min, `9,218` frames, **`0` crashes**, clean `ExitProcess(0)`, **`56.3 FPS` live-Lot peak**, `Surface_Blt` **`2.50 ms/f`** `-29.0%`, `SmoothPan` + `Pan-LOD` active, `MP3Decode ok=770 fb=0`) and atomically staged to `dist/` and `E:\ports\thesims\`:
-- `libsims_guest.so` (`35,506,440 B`, `.text = 29.21 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `674268edaee5b54df59d01593c7e3a27aebe1369211572087c77727d4760aeef`)
-- `sims-host.aarch64` (`4,071,376 B`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `b9c7ae6fb92e8a2ff1929b8a061be2bb8d306769dd27785b84866fe9319a6476`)
+Both `M8` (`-O3` + `--lto-O3` + Tier 1/2) binaries passed all `sims-arm64` gates (`304/304` tests, `0` LSE, `GLIBC <= 2.34`, `5` exports, bit-exact `frame_0001.png` for `--hooks all` & `--hooks off`, `0` crashes in headless live-Lot `-O3` stress test) and are atomically staged to `dist/` and `E:\ports\thesims\` (with `SIMS_VSYNC="0"`, `SIMS_GPU_SMOOTH_PAN="1"`, `SIMS_PROFILE="1"`):
+- `libsims_guest.so` (`.text = 29.42 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `20c8c6fb4a7a5a26a5fce85cd1679eb0a8aad216a0b00ab4d26493169cec4b2f`)
+- `sims-host.aarch64` (`3.9 MiB`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `364cbec7e3ff734d1a6328fc360b370664bdf9118a14c5f0e124e69ba3e65a3f`)
 
-Optional future polish:
-1. **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation)** for artifact-free 60 FPS Mali-G31 visual panning (`SIMS_GPU_SMOOTH_PAN="1"`).
-2. **Final PortMaster Release Zip Packaging** via `tools/package_portmaster.sh` with the verified `M7b` binaries.
+Next:
+1. Benchmark `M8` on RG351MP and inspect `E:\ports\thesims\sims.log` (compare against `M7b`'s `58.7 FPS` Nhood / `42.7–53.1 FPS` Lot / `2.07 ms/f` `Surface_Blt`).
+2. Optionally proceed to Tier 3 (DeepSeek disassembly swarm on Top 30 hottest `sims.profdata` functions) or final PortMaster release zip packaging.
