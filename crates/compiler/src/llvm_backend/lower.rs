@@ -86,9 +86,20 @@ pub fn lower_function(
 ) -> LoweredFunction {
     let plan = ctx.hook_plans.get(&entry_va).copied();
     let has_calls = function_has_calls(blocks);
+    let fpu_ssa_depths = if plan.is_none() && !has_calls {
+        crate::llvm_backend::lower_fpu::analyze_fpu_ssa(entry_va, blocks, block_index)
+    } else {
+        None
+    };
     let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
     b.ro_ranges = ctx.ro_ranges.to_vec();
-    b.begin_function_entry(entry_va, function_uses_df(blocks), has_calls, ctx.minsize);
+    b.begin_function_entry(
+        entry_va,
+        function_uses_df(blocks),
+        has_calls,
+        ctx.minsize,
+        fpu_ssa_depths.is_some(),
+    );
     let entry_split = b.out.len();
     b.terminated = true;
 
@@ -111,6 +122,9 @@ pub fn lower_function(
     }
 
     for block in blocks {
+        b.fpu_ssa_depth = fpu_ssa_depths
+            .as_ref()
+            .and_then(|depths| depths.get(&block.va).copied());
         b.label(&format!("bb_{:08x}", block.va));
         for insn in &block.insns {
             if insn.va != block.va && mid_targets.contains(&insn.va) {
@@ -524,6 +538,7 @@ fn lower_insn(
             emit_post_call_check(b, va, ret_va, rid);
         }
         Mnem::Ret => {
+            crate::llvm_backend::lower_fpu::flush_fpu_ssa(b);
             let ret_addr = b.pop32(va);
             b.store_cpu_reg(abi::ACTUAL_RETURN, &ret_addr);
             if let Some(Operand::Imm(pop_bytes)) = insn.ops.first() {

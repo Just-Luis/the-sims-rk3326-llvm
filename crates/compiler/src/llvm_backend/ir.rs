@@ -172,6 +172,8 @@ pub struct FnBuilder {
     pub terminated: bool,
     /// Read-only PE section VA ranges `(start, end)` eligible for `!invariant.load !0`.
     pub ro_ranges: Vec<(u32, u32)>,
+    /// Optional static-depth x87 FPU SSA state (`Some(depth)` while lowering in SSA mode).
+    pub fpu_ssa_depth: Option<i8>,
 }
 
 impl FnBuilder {
@@ -184,6 +186,7 @@ impl FnBuilder {
             sync_flags_at_boundary,
             terminated: false,
             ro_ranges: Vec::new(),
+            fpu_ssa_depth: None,
         }
     }
 
@@ -236,6 +239,7 @@ impl FnBuilder {
         needs_df_from_cpu: bool,
         has_entry_sp: bool,
         minsize: bool,
+        use_fpu_ssa: bool,
     ) {
         let attrs = if minsize { " minsize optsize" } else { "" };
         let _ = writeln!(
@@ -250,6 +254,11 @@ impl FnBuilder {
         }
         if has_entry_sp {
             self.line("%entry_sp = alloca i32, align 4");
+        }
+        if use_fpu_ssa {
+            for s in 0..8 {
+                self.line(&format!("%fp.{s} = alloca double, align 8"));
+            }
         }
         // Native SSA flag slots (dead flags eliminated completely by DCE)
         self.line("%fl.cf = alloca i1, align 1");
@@ -315,7 +324,7 @@ impl FnBuilder {
 
     /// Emit function signature, entry `alloca`s, register unpacking, and jump to entry block.
     pub fn begin_function(&mut self, entry_va: u32, needs_df_from_cpu: bool) {
-        self.begin_function_entry(entry_va, needs_df_from_cpu, false, false);
+        self.begin_function_entry(entry_va, needs_df_from_cpu, false, false, false);
         self.line(&format!("br label %bb_{entry_va:08x}"));
         self.terminated = true;
     }

@@ -122,10 +122,11 @@ pub enum InlineApi {
     LcMapStringW,
     MultiByteToWideChar,
     WideCharToMultiByte,
+    MsvcrtFtol,
 }
 
 impl InlineApi {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::OffsetRect,
         Self::InflateRect,
         Self::SetRect,
@@ -145,6 +146,7 @@ impl InlineApi {
         Self::LcMapStringW,
         Self::MultiByteToWideChar,
         Self::WideCharToMultiByte,
+        Self::MsvcrtFtol,
     ];
 
     pub const fn suffix(self) -> &'static str {
@@ -168,6 +170,7 @@ impl InlineApi {
             Self::LcMapStringW => "lc_map_string_w",
             Self::MultiByteToWideChar => "mb_to_wc",
             Self::WideCharToMultiByte => "wc_to_mb",
+            Self::MsvcrtFtol => "msvcrt_ftol",
         }
     }
 
@@ -189,11 +192,12 @@ impl InlineApi {
             | Self::InterlockedDecrement
             | Self::EnterCriticalSection
             | Self::LeaveCriticalSection => 1,
+            Self::MsvcrtFtol => 0,
         }
     }
 }
 
-/// Match a PE `(dll, name)` import to one of the 19 zero-FFI Win32 IAT leaf shims.
+/// Match a PE `(dll, name)` import to one of the 20 zero-FFI Win32 IAT leaf shims.
 pub fn match_inline_api(dll: &str, name: &str) -> Option<InlineApi> {
     let lower = dll.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
@@ -217,6 +221,7 @@ pub fn match_inline_api(dll: &str, name: &str) -> Option<InlineApi> {
         ("kernel32", "LCMapStringW") => Some(InlineApi::LcMapStringW),
         ("kernel32", "MultiByteToWideChar") => Some(InlineApi::MultiByteToWideChar),
         ("kernel32", "WideCharToMultiByte") => Some(InlineApi::WideCharToMultiByte),
+        ("msvcrt", "_ftol") => Some(InlineApi::MsvcrtFtol),
         _ => None,
     }
 }

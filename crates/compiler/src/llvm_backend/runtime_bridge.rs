@@ -488,9 +488,7 @@ pub fn emit_guest_rt_c(
           static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va);
 
           SIMS_HIDDEN void rt_dispatch_import(GuestCpu *cpu, uint8_t *mem, uint32_t api_va, uint32_t call_va) {{\n\
-              if (SIMS_LIKELY((cpu->hook_mask & SIMS_HOOK_IAT_SHIMS) != 0u)) {{\n\
-                  if (rt_try_indirect_shim(cpu, mem, api_va)) return;\n\
-              }}\n\
+              if (rt_try_indirect_shim(cpu, mem, api_va)) return;\n\
               cpu->regs[{}] = call_va;\n\
               cpu->regs[{}] = api_va;\n\
               const GuestHostCallbacks *cb = cpu->host ? cpu->host : g_host_callbacks;\n\
@@ -1379,6 +1377,32 @@ static inline int shim_try_wc_to_mb(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp
     return 1;
 }
 
+static inline int shim_try_msvcrt_ftol(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp, uint32_t *out) {
+    (void)mem; (void)arg_sp;
+    rt_ftol(cpu);
+    cpu->fpu_dirty = 1u;
+    *out = cpu->regs[0];
+    return 1;
+}
+
+/* Required CRT import (called by ijl10.dll on JPEG save): always active even with --hooks off. */
+SIMS_HIDDEN void rt_dispatch_shim_msvcrt_ftol(
+    GuestCpu *SIMS_RESTRICT cpu, uint8_t *SIMS_RESTRICT mem,
+    uint32_t api_va, uint32_t call_va
+) {
+    uint32_t sp = cpu->regs[4];
+    if (SIMS_LIKELY(shim_ptr_ok(cpu, sp, 4u))) {
+        uint32_t ret_val = 0u;
+        if (SIMS_LIKELY(shim_try_msvcrt_ftol(cpu, mem, sp + 4u, &ret_val))) {
+            cpu->regs[0] = ret_val;
+            cpu->regs[14] = shim_r32(mem, sp);
+            cpu->regs[4] = sp + 4u;
+            return;
+        }
+    }
+    rt_dispatch_import(cpu, mem, api_va, call_va);
+}
+
 #define DEFINE_IAT_SHIM(SUF, ARITY) \
 SIMS_HIDDEN void rt_dispatch_shim_##SUF( \
     GuestCpu *SIMS_RESTRICT cpu, uint8_t *SIMS_RESTRICT mem, \
@@ -1426,6 +1450,8 @@ static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
     if (slot >= g_shim_slot_count) return 0;
     uint8_t tag = g_shim_kind_by_slot[slot];
     if (tag == 0u) return 0;
+    /* Tag 20 (MsvcrtFtol) is a required CRT import; all others are optional perf shims. */
+    if (tag != 20u && SIMS_UNLIKELY((cpu->hook_mask & SIMS_HOOK_IAT_SHIMS) == 0u)) return 0;
     uint32_t sp = cpu->regs[4];
     if (SIMS_UNLIKELY(!shim_ptr_ok(cpu, sp, 4u))) return 0;
     uint32_t ret_val = 0u;
@@ -1451,6 +1477,7 @@ static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
     case 16u: arity = 6u; ok = shim_try_lc_map_string_w(cpu, mem, sp + 4u, &ret_val); break;
     case 17u: arity = 6u; ok = shim_try_mb_to_wc(cpu, mem, sp + 4u, &ret_val); break;
     case 18u: arity = 8u; ok = shim_try_wc_to_mb(cpu, mem, sp + 4u, &ret_val); break;
+    case 19u: arity = 0u; ok = shim_try_msvcrt_ftol(cpu, mem, sp + 4u, &ret_val); break;
     default: break;
     }
     if (SIMS_LIKELY(ok)) {
