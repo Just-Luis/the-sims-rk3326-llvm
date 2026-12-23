@@ -21,7 +21,7 @@ Read these files in exact order before editing code or running builds:
 
 - **Workspace:** `C:\Users\luisd\Documents\The Sims - rk3326\the-sims-rk3326-llvm` (clean native 3-crate Rust workspace: `crates/compiler`, `crates/runtime`, `crates/native-host`, plus `portmaster/` and `tools/`).
 - **Git / Remote:** Initialized on `main`, pushed to private GitHub repo `https://github.com/Just-Luis/the-sims-rk3326-llvm` (with `.gitattributes` enforcing Unix LF on `.sh`/`.cfg`/`.ll`/`.ninja`). Plan recorded in `docs/IMPLEMENTATION_PLAN.md`.
-- **Current Milestone:** **`M8` (`DOING` — Built, Headless-Verified & Staged for RG351MP):** Tier 1 (`1.2`–`1.3`: `SIMS_VSYNC="0"`, `SIMS_GPU_SMOOTH_PAN="1"`, `MADV_RANDOM` + pinned `.far` LRU `mmap` pool) & Tier 2 (`2.4`–`2.7`: zero-FFI `LCMapStringW`/`MultiByteToWideChar`/`WideCharToMultiByte` shims, global `-O3` + `--lto-O3` with `fn_00436af7` isolated `noinline optnone`, non-escaping stack TBAA, static-depth x87 FPU SSA promotion across `195` functions) verified & atomically staged to `dist/` and `E:\ports\thesims\`.
+- **Current Milestone:** **`M8b` (`DOING` — Built, Headless-Verified & Staged for RG351MP):** Reverted unsound stack TBAA & `-O3` back to `-O2` ThinLTO + live-Lot PGO + `--call-graph-profile-sort` while keeping `MADV_RANDOM` + pinned `.far` LRU `mmap` pool, zero-FFI `LCMapStringW`/`MultiByteToWideChar`/`WideCharToMultiByte` shims, and static-depth x87 FPU SSA promotion (`195` functions). Staged to `dist/` and `E:\ports\thesims\`.
 - **What Is Already Proven & Ready:**
   - `sims-arm64` toolchain audited & upgraded with official Debian 12 **`LLVM 16.0.6`** (`clang-16`, `opt-16`, `llvm-as-16`, `ld.lld-16`, `llvm-objdump-16`, `llvm-profdata-16`, `libclang-rt-16-dev`), `ninja 1.11.1`, `rustc 1.100.1`, **`GLIBC 2.36`**, and verified PGO smoke compile/merge.
   - **`ADR-006` Locked Calling Convention:** Regs-First `fastcc %GuestState` (`w0..w3 = eax..ebx`, `x4 = esp|ebp`, `x5 = esi|edi`, `x6 = %cpu`, `x7 = %mem`, returning `%GuestState` in `x0..x7`): `5`-instruction leaf, `5`-instruction 2-call caller, `0` stack arg spills, `0` `x19`/`x20` spills, `0` call-site `mov` shuffles.
@@ -55,10 +55,10 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (`M8` Staged for RG351MP Hardware Verification)
+## 4. Next Steps (`M8b` Staged for RG351MP Hardware Verification)
 
-Both `M8` (`-O3` + `--lto-O3` + Tier 1/2) binaries passed all `sims-arm64` gates (`304/304` tests, `0` LSE, `GLIBC <= 2.34`, `5` exports, bit-exact `frame_0001.png` for `--hooks all` & `--hooks off`, `0` crashes in headless live-Lot `-O3` stress test) and are atomically staged to `dist/` and `E:\ports\thesims\` (with `SIMS_VSYNC="0"`, `SIMS_GPU_SMOOTH_PAN="1"`, `SIMS_PROFILE="1"`):
-- `libsims_guest.so` (`.text = 29.42 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `20c8c6fb4a7a5a26a5fce85cd1679eb0a8aad216a0b00ab4d26493169cec4b2f`)
+Both `M8b` (`-O2` ThinLTO + PGO, unsound stack TBAA removed) binaries passed all `sims-arm64` gates (`304/304` tests, `0` LSE, `GLIBC <= 2.34`, `5` exports, bit-exact `frame_0001.png` for `--hooks all` & `--hooks off`) and are atomically staged to `dist/` and `E:\ports\thesims\` (with `SIMS_VSYNC="0"`, `SIMS_GPU_SMOOTH_PAN="0"`, `SIMS_PROFILE="1"`):
+- `libsims_guest.so` (`.text = 29.17 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `5410f6279928fe78e38c7c0cc34422e975862c1680e46b0e91bd9d1936499878`)
 - `sims-host.aarch64` (`3.9 MiB`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `364cbec7e3ff734d1a6328fc360b370664bdf9118a14c5f0e124e69ba3e65a3f`)
 
 Next:

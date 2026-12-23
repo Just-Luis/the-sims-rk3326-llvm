@@ -77,78 +77,6 @@ fn function_uses_df(blocks: &[Block]) -> bool {
     })
 }
 
-/// Conservative check whether `ESP` (the stack pointer) might escape into another register
-/// or callee. When `false` (leaf function, no `lea` of `esp`/`ebp`, no copy of `esp` to another
-/// GPR, no string ops), `[esp+...]` and `push`/`pop` are provably disjoint from non-stack RAM.
-fn function_stack_escapes(blocks: &[Block]) -> bool {
-    let esp = abi::ESP;
-    let ebp = abi::EBP;
-    for blk in blocks {
-        for insn in &blk.insns {
-            match insn.mnem {
-                Mnem::Call
-                | Mnem::Movs
-                | Mnem::Stos
-                | Mnem::Lods
-                | Mnem::Scas
-                | Mnem::Cmps => return true,
-                Mnem::Lea => {
-                    if let Some(Operand::Mem(m)) = insn.ops.get(1) {
-                        if m.base == esp as i8
-                            || m.index == esp as i8
-                            || m.base == ebp as i8
-                            || m.index == ebp as i8
-                        {
-                            return true;
-                        }
-                    }
-                }
-                Mnem::Xchg => {
-                    if insn
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
-                    {
-                        return true;
-                    }
-                }
-                Mnem::Add | Mnem::Sub | Mnem::And => {
-                    // Self-updates like `sub esp, 0x10` or `and esp, -16` do not escape `esp`.
-                    if insn
-                        .ops
-                        .get(1)
-                        .is_some_and(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
-                    {
-                        return true;
-                    }
-                }
-                Mnem::Push | Mnem::Pop | Mnem::Leave | Mnem::Ret | Mnem::Cmp | Mnem::Test => {
-                    // Pushing `esp` itself escapes it.
-                    if insn.mnem == Mnem::Push
-                        && insn
-                            .ops
-                            .first()
-                            .is_some_and(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
-                    {
-                        return true;
-                    }
-                }
-                _ => {
-                    // Any other instruction reading `esp` as a register operand conservatively escapes.
-                    if insn
-                        .ops
-                        .iter()
-                        .any(|op| matches!(op, Operand::Reg { r, .. } if *r == esp))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Emit complete LLVM 16 IR for a single discovered guest function.
 pub fn lower_function(
     entry_va: u32,
@@ -165,7 +93,6 @@ pub fn lower_function(
     };
     let mut b = FnBuilder::new(ctx.checked_memory, ctx.sync_flags_at_boundary);
     b.ro_ranges = ctx.ro_ranges.to_vec();
-    b.stack_disjoint = !function_stack_escapes(blocks);
     b.begin_function_entry(
         entry_va,
         function_uses_df(blocks),
