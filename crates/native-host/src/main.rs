@@ -135,8 +135,8 @@ struct Args {
     #[arg(long, default_value = "auto")]
     swap_ab: String,
 
-    /// Invert Right Stick X/Y camera pan axes (`0` = standard, `1` = drag-style invert).
-    #[arg(long, default_value_t = 0)]
+    /// Invert Right Stick X/Y camera pan axes (`1` = standard smooth pan, `0` = inverted).
+    #[arg(long, default_value_t = 1)]
     pan_invert: u8,
 
     /// Right Stick Lot camera pan mode (`smooth` or `classic`).
