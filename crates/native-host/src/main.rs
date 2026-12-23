@@ -135,16 +135,16 @@ struct Args {
     #[arg(long, default_value = "auto")]
     swap_ab: String,
 
-    /// Invert Right Stick X/Y camera pan axes (`1` = drag-style invert, `0` = standard).
-    #[arg(long, default_value_t = 1)]
+    /// Invert Right Stick X/Y camera pan axes (`0` = standard, `1` = drag-style invert).
+    #[arg(long, default_value_t = 0)]
     pan_invert: u8,
 
     /// Right Stick Lot camera pan mode (`smooth` or `classic`).
     #[arg(long, default_value = "smooth")]
     pan_mode: String,
 
-    /// Analog Smooth Pan max speed in guest pixels/sec (`120..800`).
-    #[arg(long, default_value_t = 320.0)]
+    /// Analog Smooth Pan max speed in guest pixels/sec (`80..800`).
+    #[arg(long, default_value_t = 220.0)]
     pan_speed: f32,
 
     /// Dynamic Pan Level-of-Detail policy (`auto` or `off`).

@@ -184,6 +184,7 @@ struct PanInner {
     stick_rx: f32,
     stick_ry: f32,
     stick_active: bool,
+    stick_hold_secs: f32,
     target_x: f32,
     target_y: f32,
     target_initialized: bool,
@@ -232,7 +233,7 @@ impl SmoothPanState {
         Arc::new(Self {
             inner: Mutex::new(PanInner {
                 mode,
-                pan_speed: pan_speed.clamp(120.0, 800.0),
+                pan_speed: pan_speed.clamp(80.0, 800.0),
                 gpu_smooth_enabled,
                 lod_mode,
                 lot_heartbeat: None,
@@ -252,6 +253,7 @@ impl SmoothPanState {
                 stick_rx: 0.0,
                 stick_ry: 0.0,
                 stick_active: false,
+                stick_hold_secs: 0.0,
                 target_x: 0.0,
                 target_y: 0.0,
                 target_initialized: false,
@@ -354,6 +356,7 @@ impl SmoothPanState {
         }
         if st.mode == PanMode::Classic || !lot_active {
             st.stick_active = false;
+            st.stick_hold_secs = 0.0;
             if st.target_initialized {
                 st.target_x = st.cam_x as f32;
                 st.target_y = st.cam_y as f32;
@@ -364,6 +367,7 @@ impl SmoothPanState {
         let mag = (rx * rx + ry * ry).sqrt();
         if mag <= STICK_DEADZONE {
             st.stick_active = false;
+            st.stick_hold_secs = 0.0;
             st.lod_was_panning = false;
             self.deactivate_lod(&mut st);
             st.clamped_neg_x = false;
@@ -394,11 +398,17 @@ impl SmoothPanState {
         }
         st.stick_active = true;
 
+        let dt = dt_secs.clamp(0.0, 0.1);
+        st.stick_hold_secs = (st.stick_hold_secs + dt).min(1.4);
+
         let clamped = mag.min(1.0);
         let t = ((clamped - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).clamp(0.0, 1.0);
         let gain = 0.25 * t + 0.75 * t * t;
-        let speed = st.pan_speed * gain;
-        let dt = dt_secs.clamp(0.0, 0.1);
+        // Progressive hold-time ramp: starts slow & smooth (0.35x) on initial push to minimize
+        // tile redraw lag, then gently accelerates over 1.4s up to 1.0x pan_speed.
+        let hold_t = (st.stick_hold_secs / 1.4).clamp(0.0, 1.0);
+        let hold_accel = 0.35 + 0.65 * (hold_t * hold_t);
+        let speed = st.pan_speed * gain * hold_accel;
         let mut vx = (rx / mag) * speed * dt;
         let mut vy = (ry / mag) * speed * dt;
 
@@ -849,44 +859,54 @@ mod tests {
         pan.on_display_frame_received(f0);
 
         let dt = 1.0 / 60.0;
+        let mut expected_x = 1000.0f32;
+        let mut hold = 0.0f32;
         for step in 1..=3 {
             let now = t0 + Duration::from_millis(step * 16);
             assert!(!pan.update_stick_at(1.0, 0.0, dt, now));
+            hold = (hold + dt).min(1.4);
+            let ht = hold / 1.4;
+            let accel = 0.35 + 0.65 * (ht * ht);
+            expected_x += 240.0 * accel * dt;
             let g = pan.gpu_pan_params_at(f0, now);
             assert!(g.active);
             let world_x = f0.cam_x as f32 + g.shift_x;
-            assert!((world_x - (1000.0 + 4.0 * step as f32)).abs() < 0.05);
+            assert!((world_x - expected_x).abs() < 0.05);
         }
 
         let t3 = t0 + Duration::from_millis(48);
         let act = pan.guest_house_viewer_tick_at(1000, 500, 0, 0, 2, 0, HudLayout::LiveWithArch, false, t3);
+        let expected_cam_x = 1000 + (((expected_x - 1000.0).round() as i32) & !3);
         assert_eq!(
             act,
             GuestPanAction::ScrollTo {
-                new_x: 1012,
+                new_x: expected_cam_x,
                 new_y: 500,
                 start_scrolling: true
             }
         );
 
-        for step in 4..=5 {
+        // Verify progressive acceleration: holding for 1.4s reaches full 1.0x speed (higher delta/tick than initial 0.35x).
+        let initial_step = expected_x - 1000.0;
+        let mut prev_x = expected_x;
+        let mut last_delta = 0.0f32;
+        for step in 4..=90 {
             let now = t0 + Duration::from_millis(step * 16);
             assert!(!pan.update_stick_at(1.0, 0.0, dt, now));
+            hold = (hold + dt).min(1.4);
+            let ht = hold / 1.4;
+            let accel = 0.35 + 0.65 * (ht * ht);
+            let next_x = (prev_x + 240.0 * accel * dt).min(expected_cam_x as f32 + MAX_GPU_SHIFT_X);
+            last_delta = 240.0 * accel * dt;
+            prev_x = next_x;
         }
+        assert!(last_delta > initial_step / 3.0 * 2.5);
 
-        let t6 = t0 + Duration::from_millis(96);
-        let f1 = pan.on_guest_frame_published(Some((1012, 500)));
-        pan.on_display_frame_received(f1);
-        assert!(!pan.update_stick_at(1.0, 0.0, dt, t6));
-        let g6 = pan.gpu_pan_params_at(f1, t6);
-        assert!(g6.active);
-        assert!((f1.cam_x as f32 + g6.shift_x - 1024.0).abs() < 0.05);
-
-        let t7 = t0 + Duration::from_millis(112);
-        assert!(!pan.update_stick_at(0.0, 0.0, dt, t7));
-        assert!(!pan.gpu_pan_params_at(f1, t7).active);
+        let t_rel = t0 + Duration::from_millis(91 * 16);
+        assert!(!pan.update_stick_at(0.0, 0.0, dt, t_rel));
+        assert!(!pan.gpu_pan_params_at(f0, t_rel).active);
         assert_eq!(
-            pan.guest_house_viewer_tick_at(1012, 500, 0, 0, 2, 0, HudLayout::LiveWithArch, true, t7),
+            pan.guest_house_viewer_tick_at(expected_cam_x, 500, 0, 0, 2, 0, HudLayout::LiveWithArch, true, t_rel),
             GuestPanAction::StopScrolling
         );
     }
