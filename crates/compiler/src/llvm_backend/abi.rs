@@ -98,8 +98,9 @@ pub const SIMS_HOOK_CONTAINERS: u32 = 1 << 7;
 pub const SIMS_HOOK_AUDIO: u32 = 1 << 8;
 pub const SIMS_HOOK_PAN: u32 = 1 << 9;
 
-/// 16 Zero-FFI Win32 IAT leaf shims (Bucket 1A: 9 `user32` Rect*, 5 `kernel32` Interlocked*,
-/// 2 `kernel32` CriticalSection via guest-RAM `CS_MIRROR_MAGIC` mirror, strictly `0` LSE).
+/// 19 Zero-FFI Win32 IAT leaf shims (Bucket 1A: 9 `user32` Rect*, 5 `kernel32` Interlocked*,
+/// 2 `kernel32` CriticalSection via guest-RAM `CS_MIRROR_MAGIC` mirror, plus M8.2 stateless
+/// `LCMapStringW`, `MultiByteToWideChar`, `WideCharToMultiByte` fast-paths; strictly `0` LSE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InlineApi {
     OffsetRect,
@@ -118,10 +119,13 @@ pub enum InlineApi {
     InterlockedCompareExchange,
     EnterCriticalSection,
     LeaveCriticalSection,
+    LcMapStringW,
+    MultiByteToWideChar,
+    WideCharToMultiByte,
 }
 
 impl InlineApi {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::OffsetRect,
         Self::InflateRect,
         Self::SetRect,
@@ -138,6 +142,9 @@ impl InlineApi {
         Self::InterlockedCompareExchange,
         Self::EnterCriticalSection,
         Self::LeaveCriticalSection,
+        Self::LcMapStringW,
+        Self::MultiByteToWideChar,
+        Self::WideCharToMultiByte,
     ];
 
     pub const fn suffix(self) -> &'static str {
@@ -158,18 +165,23 @@ impl InlineApi {
             Self::InterlockedCompareExchange => "interlocked_cmpxchg",
             Self::EnterCriticalSection => "enter_cs",
             Self::LeaveCriticalSection => "leave_cs",
+            Self::LcMapStringW => "lc_map_string_w",
+            Self::MultiByteToWideChar => "mb_to_wc",
+            Self::WideCharToMultiByte => "wc_to_mb",
         }
     }
 
     pub const fn arity(self) -> u32 {
         match self {
+            Self::WideCharToMultiByte => 8,
+            Self::LcMapStringW | Self::MultiByteToWideChar => 6,
+            Self::SetRect => 5,
             Self::OffsetRect
             | Self::InflateRect
             | Self::IntersectRect
             | Self::UnionRect
             | Self::PtInRect
             | Self::InterlockedCompareExchange => 3,
-            Self::SetRect => 5,
             Self::CopyRect | Self::InterlockedExchange | Self::InterlockedExchangeAdd => 2,
             Self::SetRectEmpty
             | Self::IsRectEmpty
@@ -181,7 +193,7 @@ impl InlineApi {
     }
 }
 
-/// Match a PE `(dll, name)` import to one of the 16 zero-FFI Win32 IAT leaf shims.
+/// Match a PE `(dll, name)` import to one of the 19 zero-FFI Win32 IAT leaf shims.
 pub fn match_inline_api(dll: &str, name: &str) -> Option<InlineApi> {
     let lower = dll.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
@@ -202,6 +214,9 @@ pub fn match_inline_api(dll: &str, name: &str) -> Option<InlineApi> {
         ("kernel32", "InterlockedCompareExchange") => Some(InlineApi::InterlockedCompareExchange),
         ("kernel32", "EnterCriticalSection") => Some(InlineApi::EnterCriticalSection),
         ("kernel32", "LeaveCriticalSection") => Some(InlineApi::LeaveCriticalSection),
+        ("kernel32", "LCMapStringW") => Some(InlineApi::LcMapStringW),
+        ("kernel32", "MultiByteToWideChar") => Some(InlineApi::MultiByteToWideChar),
+        ("kernel32", "WideCharToMultiByte") => Some(InlineApi::WideCharToMultiByte),
         _ => None,
     }
 }

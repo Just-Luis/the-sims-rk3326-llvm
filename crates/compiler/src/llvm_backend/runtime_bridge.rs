@@ -1199,6 +1199,186 @@ static inline int shim_try_leave_cs(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp
     return 0;
 }
 
+static inline uint16_t shim_r16(const uint8_t *mem, uint32_t addr) {
+    uint16_t v; __builtin_memcpy(&v, mem + (uintptr_t)addr, 2); return v;
+}
+
+static inline void shim_w16(uint8_t *mem, uint32_t addr, uint16_t v) {
+    __builtin_memcpy(mem + (uintptr_t)addr, &v, 2);
+}
+
+static const uint16_t SHIM_CP1252[32] = {
+    0x20acu, 0x0081u, 0x201au, 0x0192u, 0x201eu, 0x2026u, 0x2020u, 0x2021u,
+    0x02c6u, 0x2030u, 0x0160u, 0x2039u, 0x0152u, 0x008du, 0x017du, 0x008fu,
+    0x0090u, 0x2018u, 0x2019u, 0x201cu, 0x201du, 0x2022u, 0x2013u, 0x2014u,
+    0x02dcu, 0x2122u, 0x0161u, 0x203au, 0x0153u, 0x009du, 0x017eu, 0x0178u,
+};
+
+static inline int shim_try_lc_map_string_w(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp, uint32_t *out) {
+    if (!shim_ptr_ok(cpu, arg_sp, 24u)) return 0;
+    uint32_t locale = shim_r32(mem, arg_sp);
+    if (locale != 0u && locale != 0x400u && locale != 0x800u && locale != 0x409u && locale != 0x7fu) return 0;
+    uint32_t flags = shim_r32(mem, arg_sp + 4u);
+    if (flags != 0x100u && flags != 0x200u) return 0;
+    uint32_t src = shim_r32(mem, arg_sp + 8u);
+    int32_t cch_src = (int32_t)shim_r32(mem, arg_sp + 12u);
+    uint32_t dst = shim_r32(mem, arg_sp + 16u);
+    int32_t cch_dst = (int32_t)shim_r32(mem, arg_sp + 20u);
+    if (src == 0u || cch_src == 0 || cch_dst < 0) return 0;
+    uint32_t count = 0u;
+    if (cch_src < 0) {
+        if (!shim_ptr_ok(cpu, src, 2u)) return 0;
+        uint32_t max_u = 4096u;
+        if (cpu->mem_size != 0ull) {
+            uint64_t avail = (cpu->mem_size - (uint64_t)src) >> 1;
+            if (avail < (uint64_t)max_u) max_u = (uint32_t)avail;
+        }
+        uint32_t found = 0u;
+        for (uint32_t i = 0u; i < max_u; i++) {
+            uint16_t u = shim_r16(mem, src + (i << 1));
+            if (u > 0x00ffu) return 0;
+            if (u == 0u) { count = i + 1u; found = 1u; break; }
+        }
+        if (!found) return 0;
+    } else {
+        if (cch_src > 4096) return 0;
+        count = (uint32_t)cch_src;
+        if (!shim_ptr_ok(cpu, src, count << 1)) return 0;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (shim_r16(mem, src + (i << 1)) > 0x00ffu) return 0;
+        }
+    }
+    if (cch_dst == 0) { *out = count; return 1; }
+    if (dst == 0u || (uint32_t)cch_dst < count) return 0;
+    if (!shim_ptr_ok(cpu, dst, count << 1)) return 0;
+    if (dst != src && (uint64_t)dst < (uint64_t)src + ((uint64_t)count << 1) &&
+        (uint64_t)src < (uint64_t)dst + ((uint64_t)count << 1)) return 0;
+    if (flags == 0x200u) {
+        for (uint32_t i = 0u; i < count; i++) {
+            uint16_t u = shim_r16(mem, src + (i << 1));
+            if ((u >= 0x61u && u <= 0x7au) || (u >= 0xe0u && u <= 0xf6u) || (u >= 0xf8u && u <= 0xfeu)) {
+                u = (uint16_t)(u - 0x20u);
+            } else if (u == 0xffu) {
+                u = 0x0178u;
+            } else if (u == 0xb5u) {
+                u = 0x039cu;
+            }
+            shim_w16(mem, dst + (i << 1), u);
+        }
+    } else {
+        for (uint32_t i = 0u; i < count; i++) {
+            uint16_t u = shim_r16(mem, src + (i << 1));
+            if ((u >= 0x41u && u <= 0x5au) || (u >= 0xc0u && u <= 0xd6u) || (u >= 0xd8u && u <= 0xdeu)) {
+                u = (uint16_t)(u + 0x20u);
+            }
+            shim_w16(mem, dst + (i << 1), u);
+        }
+    }
+    *out = count;
+    return 1;
+}
+
+static inline int shim_try_mb_to_wc(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp, uint32_t *out) {
+    if (!shim_ptr_ok(cpu, arg_sp, 24u)) return 0;
+    uint32_t cp = shim_r32(mem, arg_sp);
+    if (cp != 0u && cp != 1252u) return 0;
+    uint32_t flags = shim_r32(mem, arg_sp + 4u);
+    if ((flags & ~0x09u) != 0u) return 0;
+    uint32_t src = shim_r32(mem, arg_sp + 8u);
+    int32_t cb = (int32_t)shim_r32(mem, arg_sp + 12u);
+    uint32_t dst = shim_r32(mem, arg_sp + 16u);
+    int32_t cch_dst = (int32_t)shim_r32(mem, arg_sp + 20u);
+    if (src == 0u || cb == 0 || cb < -1 || cch_dst < 0) return 0;
+    uint32_t count = 0u;
+    if (cb == -1) {
+        if (!shim_ptr_ok(cpu, src, 1u)) return 0;
+        uint32_t max_b = 4096u;
+        if (cpu->mem_size != 0ull) {
+            uint64_t avail = cpu->mem_size - (uint64_t)src;
+            if (avail < (uint64_t)max_b) max_b = (uint32_t)avail;
+        }
+        const uint8_t *sp_p = mem + (uintptr_t)src;
+        uint32_t found = 0u;
+        for (uint32_t i = 0u; i < max_b; i++) {
+            if (sp_p[i] == 0u) { count = i + 1u; found = 1u; break; }
+        }
+        if (!found) return 0;
+    } else {
+        if (cb > 4096) return 0;
+        count = (uint32_t)cb;
+        if (!shim_ptr_ok(cpu, src, count)) return 0;
+    }
+    if (cch_dst == 0) { *out = count; return 1; }
+    if (dst == 0u || (uint32_t)cch_dst < count) return 0;
+    if (!shim_ptr_ok(cpu, dst, count << 1)) return 0;
+    if ((uint64_t)dst < (uint64_t)src + (uint64_t)count &&
+        (uint64_t)src < (uint64_t)dst + ((uint64_t)count << 1)) return 0;
+    const uint8_t *sp_p = mem + (uintptr_t)src;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint8_t b = sp_p[i];
+        uint16_t u = (b >= 0x80u && b <= 0x9fu) ? SHIM_CP1252[b - 0x80u] : (uint16_t)b;
+        shim_w16(mem, dst + (i << 1), u);
+    }
+    *out = count;
+    return 1;
+}
+
+static inline int shim_try_wc_to_mb(GuestCpu *cpu, uint8_t *mem, uint32_t arg_sp, uint32_t *out) {
+    if (!shim_ptr_ok(cpu, arg_sp, 32u)) return 0;
+    uint32_t cp = shim_r32(mem, arg_sp);
+    if (cp != 0u && cp != 1252u) return 0;
+    uint32_t flags = shim_r32(mem, arg_sp + 4u);
+    if (flags != 0u && flags != 0x400u) return 0;
+    uint32_t src = shim_r32(mem, arg_sp + 8u);
+    int32_t cch = (int32_t)shim_r32(mem, arg_sp + 12u);
+    uint32_t dst = shim_r32(mem, arg_sp + 16u);
+    int32_t cb_dst = (int32_t)shim_r32(mem, arg_sp + 20u);
+    uint32_t def_ch = shim_r32(mem, arg_sp + 24u);
+    uint32_t used_def = shim_r32(mem, arg_sp + 28u);
+    if (src == 0u || cch == 0 || cch < -1 || cb_dst < 0 || def_ch != 0u) return 0;
+    if (used_def != 0u && !shim_ptr_ok(cpu, used_def, 4u)) return 0;
+    uint32_t count = 0u;
+    if (cch == -1) {
+        if (!shim_ptr_ok(cpu, src, 2u)) return 0;
+        uint32_t max_u = 4096u;
+        if (cpu->mem_size != 0ull) {
+            uint64_t avail = (cpu->mem_size - (uint64_t)src) >> 1;
+            if (avail < (uint64_t)max_u) max_u = (uint32_t)avail;
+        }
+        uint32_t found = 0u;
+        for (uint32_t i = 0u; i < max_u; i++) {
+            uint16_t u = shim_r16(mem, src + (i << 1));
+            if (!(u < 0x80u || (u >= 0xa0u && u <= 0xffu))) return 0;
+            if (u == 0u) { count = i + 1u; found = 1u; break; }
+        }
+        if (!found) return 0;
+    } else {
+        if (cch > 4096) return 0;
+        count = (uint32_t)cch;
+        if (!shim_ptr_ok(cpu, src, count << 1)) return 0;
+        for (uint32_t i = 0u; i < count; i++) {
+            uint16_t u = shim_r16(mem, src + (i << 1));
+            if (!(u < 0x80u || (u >= 0xa0u && u <= 0xffu))) return 0;
+        }
+    }
+    if (cb_dst == 0) {
+        if (used_def != 0u) shim_w32(mem, used_def, 0u);
+        *out = count;
+        return 1;
+    }
+    if (dst == 0u || (uint32_t)cb_dst < count) return 0;
+    if (!shim_ptr_ok(cpu, dst, count)) return 0;
+    if ((uint64_t)dst < (uint64_t)src + ((uint64_t)count << 1) &&
+        (uint64_t)src < (uint64_t)dst + (uint64_t)count) return 0;
+    uint8_t *dp = mem + (uintptr_t)dst;
+    for (uint32_t i = 0u; i < count; i++) {
+        dp[i] = (uint8_t)shim_r16(mem, src + (i << 1));
+    }
+    if (used_def != 0u) shim_w32(mem, used_def, 0u);
+    *out = count;
+    return 1;
+}
+
 #define DEFINE_IAT_SHIM(SUF, ARITY) \
 SIMS_HIDDEN void rt_dispatch_shim_##SUF( \
     GuestCpu *SIMS_RESTRICT cpu, uint8_t *SIMS_RESTRICT mem, \
@@ -1235,6 +1415,9 @@ DEFINE_IAT_SHIM(interlocked_xadd, 2u)
 DEFINE_IAT_SHIM(interlocked_cmpxchg, 3u)
 DEFINE_IAT_SHIM(enter_cs, 1u)
 DEFINE_IAT_SHIM(leave_cs, 1u)
+DEFINE_IAT_SHIM(lc_map_string_w, 6u)
+DEFINE_IAT_SHIM(mb_to_wc, 6u)
+DEFINE_IAT_SHIM(wc_to_mb, 8u)
 #undef DEFINE_IAT_SHIM
 
 static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
@@ -1265,6 +1448,9 @@ static int rt_try_indirect_shim(GuestCpu *cpu, uint8_t *mem, uint32_t api_va) {
     case 13u: arity = 3u; ok = shim_try_interlocked_cmpxchg(cpu, mem, sp + 4u, &ret_val); break;
     case 14u: arity = 1u; ok = shim_try_enter_cs(cpu, mem, sp + 4u, &ret_val); break;
     case 15u: arity = 1u; ok = shim_try_leave_cs(cpu, mem, sp + 4u, &ret_val); break;
+    case 16u: arity = 6u; ok = shim_try_lc_map_string_w(cpu, mem, sp + 4u, &ret_val); break;
+    case 17u: arity = 6u; ok = shim_try_mb_to_wc(cpu, mem, sp + 4u, &ret_val); break;
+    case 18u: arity = 8u; ok = shim_try_wc_to_mb(cpu, mem, sp + 4u, &ret_val); break;
     default: break;
     }
     if (SIMS_LIKELY(ok)) {
