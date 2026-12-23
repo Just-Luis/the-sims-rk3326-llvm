@@ -55,12 +55,12 @@ Read these files in exact order before editing code or running builds:
 
 ---
 
-## 4. Next Steps (`M7` Staged — Awaiting RG351MP Hardware `sims.log`)
+## 4. Next Steps (All Milestones `M0`–`M7b` Verified on RG351MP)
 
-Both `M7` binaries are verified and atomically staged (`os.fsync` + read-back SHA-256) to `dist/` and `E:\ports\thesims\`:
-- `libsims_guest.so` (`35,818,112 B`, `.text = 29.50 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `bb5811ab9a62f62fbf0ee6c5d1fb5588e620bf922b8414b5eb1e55205c056e49`)
-- `sims-host.aarch64` (`4,071,376 B`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `5f170604e34930179428760f418fa03971ade5ca9f72df06f6020df2cda23c13`)
+Both `M7b` binaries are verified on real RG351MP hardware (`472.98 s` / 7.9 min, `9,218` frames, **`0` crashes**, clean `ExitProcess(0)`, **`56.3 FPS` live-Lot peak**, `Surface_Blt` **`2.50 ms/f`** `-29.0%`, `SmoothPan` + `Pan-LOD` active, `MP3Decode ok=770 fb=0`) and atomically staged to `dist/` and `E:\ports\thesims\`:
+- `libsims_guest.so` (`35,506,440 B`, `.text = 29.21 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, `hooks_available = 0x3fb`, SHA-256 `674268edaee5b54df59d01593c7e3a27aebe1369211572087c77727d4760aeef`)
+- `sims-host.aarch64` (`4,071,376 B`, `GLIBC_2.34`, `0` Wasmtime, `0` unguarded LSE, SHA-256 `b9c7ae6fb92e8a2ff1929b8a061be2bb8d306769dd27785b84866fe9319a6476`)
 
-Next:
-1. Safely eject `E:`, benchmark on RG351MP (enter live Lot, pan, Buy/Live mode), and compare `E:\ports\thesims\sims.log` against `M6b` (`38.10 FPS` avg, `Surface_Blt 3.52 ms/f`, `D3DDevice_DrawIndexedPrimitive 2.10 ms/f`, `Guest 18.4 ms/f`).
-2. Optional follow-ups: **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation)** for artifact-free 60 FPS Mali-G31 visual panning, and final PortMaster zip packaging (`tools/package_portmaster.sh`).
+Optional future polish:
+1. **`T7.5` (`E1`: True 2-Layer GPU World + HUD Separation)** for artifact-free 60 FPS Mali-G31 visual panning (`SIMS_GPU_SMOOTH_PAN="1"`).
+2. **Final PortMaster Release Zip Packaging** via `tools/package_portmaster.sh` with the verified `M7b` binaries.

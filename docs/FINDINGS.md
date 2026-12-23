@@ -218,3 +218,13 @@ caller_regsfirst_8:
   - `sims-host.aarch64` (`4,071,376 B`, SHA-256 `5f170604e34930179428760f418fa03971ade5ca9f72df06f6020df2cda23c13`): **`GLIBC_2.34`**, **`WASMTIME_REFS = 0`**, `0` unguarded LSE (`17` guarded `libgcc` helpers).
   - Headless cold-boot `frame_0001.png` (`2.16 s`): SHA-256 **`e848c17f99a398bb03572240354da54212e373d9b629d3a70cc49c9769cbdb79` (BIT-EXACT)**; `LZ4-v2` warm-boot live-Lot (`1,344` D3D draw calls, `MP3Decode ok=155 fb=0`, `0` crashes).
   - Atomically staged (`os.fsync` + read-back SHA-256) to `dist/` and `E:\ports\thesims\`.
+- **`M7b` Stability & `SmoothPan` Fix + RG351MP 7.9-Minute Real-Hardware Verification (`2026-12-22`, `E:\ports\thesims\sims.log`):**
+  - **Root Causes Found via 8-Frame ARM64 `x29` Backtrace (`crash.rs`) & Post-`SDL_Init` Signal Re-Install (`main.rs`):**
+    1. `-O3`/`--lto-O3` caused a reproducible `SIGSEGV` in `fn_00436af7` (`+0x1c50`) while moving in a live Lot; switching Pass 2 back to `-O2` (keeping `@rt_icall_fastcc` + live-Lot PGO + `--call-graph-profile-sort`) resolved it 100% (`0` crashes across `472.98 s`).
+    2. `SmoothPan` (`rt_hook_smooth_pan_004a8d7c`) and `AABB` NEON (`fn_0059a1ce`) had mid-block jump targets (`0x004a8d72`) not present in `block_index`; splitting basic blocks at mid-hook targets in `lower.rs` activated true 360° analog `SmoothPan` + `Pan-LOD` + `0.35x -> 1.0x` hold-time ramp (`SIMS_PAN_SPEED="220"`, `SIMS_PAN_INVERT="1"`).
+  - **Final `M7b` Binaries:** `libsims_guest.so` (`.text = 29.21 MiB`, `0` LSE, `GLIBC_2.29`, `5` exports, SHA-256 `674268ed...`) + `sims-host.aarch64` (`3.9 MiB`, `GLIBC_2.34`, `0` Wasmtime, SHA-256 `b9c7ae6f...`).
+  - **RG351MP Results (`472.98 s`, `9,218` frames, multiple Lots, `0` crashes, clean `ExitProcess(0)`):**
+    - Live-Lot peak FPS: **`56.3 FPS`** (`47.7–56.3 FPS` steady-state across both Lots; up from `51.9 FPS` in `M6b`).
+    - `ddraw.dll!Surface_Blt`: **`2.50 ms/frame`** (down from `3.52 ms/f` in `M6b`, **`-29.0%`**).
+    - `SmoothPan` & `Pan-LOD` verified active: `[hud-layout] live=3746 tall=973 hidden=2784 modal=1111` (`8,614` Lot frames), `[pan-lod] mode=smooth lod=auto activations=56 deactivations=56 gc_defers=384`.
+    - Audio & thermals: `symphonia` `MP3Decode ok=770, nonzero=689, fb=0 (0.02 ms/f)`, `44100 Hz` ALSA `1.7%` wall, `temp = 58–59°C` @ `1296 MHz`.
