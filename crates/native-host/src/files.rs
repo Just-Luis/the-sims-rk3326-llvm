@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 const FD_POOL_CAPACITY: usize = 64;
-const MMAP_POOL_CAPACITY: usize = 256;
-const MMAP_MIN_SIZE: u64 = 16 * 1024;
+const MMAP_POOL_CAPACITY: usize = 128;
+const MMAP_MIN_SIZE: u64 = 64 * 1024;
 const JOURNAL_COMPACT_THRESHOLD: usize = 8 * 1024 * 1024;
 
 #[derive(Default, Debug)]
@@ -35,7 +35,7 @@ struct MmapSlice {
 }
 
 impl MmapSlice {
-    fn map_file(file: &File, len: usize, random_access: bool) -> Option<Self> {
+    fn map_file(file: &File, len: usize) -> Option<Self> {
         if len == 0 {
             return None;
         }
@@ -52,13 +52,6 @@ impl MmapSlice {
         if ptr == libc::MAP_FAILED {
             None
         } else {
-            if random_access {
-                // Prevent Linux's 128 KiB sequential readahead from amplifying
-                // random 128B..4KB .far archive seeks on slow SD cards.
-                unsafe {
-                    libc::madvise(ptr, len, libc::MADV_RANDOM);
-                }
-            }
             Some(Self { ptr, len })
         }
     }
@@ -82,7 +75,6 @@ impl Drop for MmapSlice {
 struct FdPool {
     fds: HashMap<usize, File>,
     fd_order: VecDeque<usize>,
-    pinned_mmaps: HashMap<usize, MmapSlice>,
     mmaps: HashMap<usize, MmapSlice>,
     mmap_order: VecDeque<usize>,
     profiler: Arc<BootProfiler>,
@@ -93,7 +85,6 @@ impl FdPool {
         Self {
             fds: HashMap::with_capacity(FD_POOL_CAPACITY),
             fd_order: VecDeque::with_capacity(FD_POOL_CAPACITY),
-            pinned_mmaps: HashMap::with_capacity(32),
             mmaps: HashMap::with_capacity(MMAP_POOL_CAPACITY),
             mmap_order: VecDeque::with_capacity(MMAP_POOL_CAPACITY),
             profiler,
@@ -139,65 +130,32 @@ impl FdPool {
         }
 
         if file_size >= MMAP_MIN_SIZE && file_size <= usize::MAX as u64 {
-            let is_far = rel.len() >= 4
-                && rel.as_bytes()[rel.len() - 4..].eq_ignore_ascii_case(b".far");
             let mut open_miss = false;
-            if is_far {
-                if let std::collections::hash_map::Entry::Vacant(e) =
-                    self.pinned_mmaps.entry(file_id)
-                {
-                    let file = File::open(path)?;
-                    open_miss = true;
-                    if let Some(mapped) = MmapSlice::map_file(&file, file_size as usize, true) {
-                        e.insert(mapped);
-                    }
-                }
-                if let Some(mapped) = self.pinned_mmaps.get(&file_id) {
-                    let start = offset as usize;
-                    dst.copy_from_slice(&mapped.as_bytes()[start..start + dst.len()]);
-                    if let Some(t) = t0 {
-                        self.profiler.record_io(
-                            rel,
-                            dst.len(),
-                            open_miss,
-                            t.elapsed().as_nanos() as u64,
-                        );
-                    }
-                    return Ok(());
-                }
-            } else {
-                if !self.mmaps.contains_key(&file_id) {
-                    let file = File::open(path)?;
-                    open_miss = true;
-                    if let Some(mapped) = MmapSlice::map_file(&file, file_size as usize, false) {
-                        if self.mmaps.len() >= MMAP_POOL_CAPACITY {
-                            if let Some(evict) = self.mmap_order.pop_front() {
-                                self.mmaps.remove(&evict);
-                            }
+            if !self.mmaps.contains_key(&file_id) {
+                let file = File::open(path)?;
+                open_miss = true;
+                if let Some(mapped) = MmapSlice::map_file(&file, file_size as usize) {
+                    if self.mmaps.len() >= MMAP_POOL_CAPACITY {
+                        if let Some(evict) = self.mmap_order.pop_front() {
+                            self.mmaps.remove(&evict);
                         }
-                        self.mmap_order.push_back(file_id);
-                        self.mmaps.insert(file_id, mapped);
                     }
-                } else if self.mmap_order.back() != Some(&file_id) {
-                    // Refresh LRU recency on hit so hot .iff files stay resident.
-                    if let Some(pos) = self.mmap_order.iter().position(|&id| id == file_id) {
-                        self.mmap_order.remove(pos);
-                        self.mmap_order.push_back(file_id);
-                    }
+                    self.mmap_order.push_back(file_id);
+                    self.mmaps.insert(file_id, mapped);
                 }
-                if let Some(mapped) = self.mmaps.get(&file_id) {
-                    let start = offset as usize;
-                    dst.copy_from_slice(&mapped.as_bytes()[start..start + dst.len()]);
-                    if let Some(t) = t0 {
-                        self.profiler.record_io(
-                            rel,
-                            dst.len(),
-                            open_miss,
-                            t.elapsed().as_nanos() as u64,
-                        );
-                    }
-                    return Ok(());
+            }
+            if let Some(mapped) = self.mmaps.get(&file_id) {
+                let start = offset as usize;
+                dst.copy_from_slice(&mapped.as_bytes()[start..start + dst.len()]);
+                if let Some(t) = t0 {
+                    self.profiler.record_io(
+                        rel,
+                        dst.len(),
+                        open_miss,
+                        t.elapsed().as_nanos() as u64,
+                    );
                 }
+                return Ok(());
             }
         }
 
