@@ -173,32 +173,34 @@ mod linux_imp {
     }
 
     #[cfg(target_arch = "aarch64")]
-    unsafe fn extract_regs(ucontext: *const c_void) -> (usize, usize, usize) {
+    unsafe fn extract_regs(ucontext: *const c_void) -> (usize, usize, usize, usize) {
         if ucontext.is_null() {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
         let uc = &*(ucontext as *const libc::ucontext_t);
         (
             uc.uc_mcontext.pc as usize,
             uc.uc_mcontext.regs[30] as usize,
             uc.uc_mcontext.sp as usize,
+            uc.uc_mcontext.regs[29] as usize,
         )
     }
 
     #[cfg(target_arch = "x86_64")]
-    unsafe fn extract_regs(ucontext: *const c_void) -> (usize, usize, usize) {
+    unsafe fn extract_regs(ucontext: *const c_void) -> (usize, usize, usize, usize) {
         if ucontext.is_null() {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
         let uc = &*(ucontext as *const libc::ucontext_t);
         let rip = uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
         let rsp = uc.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
-        (rip, 0, rsp)
+        let rbp = uc.uc_mcontext.gregs[libc::REG_RBP as usize] as usize;
+        (rip, 0, rsp, rbp)
     }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    unsafe fn extract_regs(_ucontext: *const c_void) -> (usize, usize, usize) {
-        (0, 0, 0)
+    unsafe fn extract_regs(_ucontext: *const c_void) -> (usize, usize, usize, usize) {
+        (0, 0, 0, 0)
     }
 
     unsafe fn write_stderr_all(bytes: &[u8]) {
@@ -227,7 +229,7 @@ mod linux_imp {
             (*info).si_addr() as usize
         };
         let si_code = if info.is_null() { 0 } else { (*info).si_code };
-        let (pc, lr, sp) = extract_regs(ucontext);
+        let (pc, lr, sp, fp) = extract_regs(ucontext);
 
         let g_base = GUEST_MEM_BASE.load(Ordering::Acquire);
         let g_limit = GUEST_MEM_LIMIT.load(Ordering::Acquire);
@@ -305,6 +307,38 @@ mod linux_imp {
                 dfmt.push_str("\n");
                 write_stderr_all(dfmt.as_bytes());
             }
+        }
+
+        // Walk up to 8 frame-pointer frames (strictly monotonic within 512 KiB of sp) to expose callers.
+        let mut cur_fp = fp;
+        let max_fp = sp.saturating_add(512 * 1024);
+        for depth in 0..8u64 {
+            if cur_fp < sp || cur_fp >= max_fp || (cur_fp & 7) != 0 {
+                break;
+            }
+            let next_fp = *(cur_fp as *const usize);
+            let ret_pc = *((cur_fp + std::mem::size_of::<usize>()) as *const usize);
+            if ret_pc == 0 {
+                break;
+            }
+            let mut bfmt = StackFmt::new();
+            bfmt.push_str("[crash] bt#");
+            bfmt.push_u64(depth);
+            bfmt.push_str(" pc=");
+            bfmt.push_hex(ret_pc, 8);
+            let mut dl: libc::Dl_info = std::mem::zeroed();
+            if libc::dladdr(ret_pc as *const c_void, &mut dl) != 0 {
+                bfmt.push_str(" ");
+                bfmt.push_cstr_ptr(dl.dli_fname, 128);
+                bfmt.push_str("+");
+                bfmt.push_hex(ret_pc.saturating_sub(dl.dli_fbase as usize), 4);
+            }
+            bfmt.push_str("\n");
+            write_stderr_all(bfmt.as_bytes());
+            if next_fp <= cur_fp {
+                break;
+            }
+            cur_fp = next_fp;
         }
 
         // Disposition was reset by SA_RESETHAND, so raise terminates with original signal.
