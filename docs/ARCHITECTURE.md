@@ -55,6 +55,7 @@ define dso_local fastcc %GuestState @fn_00401000(
 - Emit sharded LLVM IR (`.ll`) modules compiled with `-mcpu=cortex-a35 -march=armv8-a -mno-outline-atomics -flto=thin`.
 - **Pass 1 (Profile):** Build an instrumented `.so` (`-fprofile-generate`), run a representative workload (boot + Neighborhood + Lot + panning), merge with `llvm-profdata merge`.
 - **Pass 2 (Optimized Release):** Rebuild with `-fprofile-use=sims.profdata -flto=thin` so LLVM automatically promotes every genuinely hot function across the entire binary to `-O3` with cross-shard inlining and hot/cold splitting, while leaving dead/cold functions at `-Oz` within the `25.00 MiB` `.text` budget.
+- **Post-`M4` Selective Hooks (Optional Bonus):** Only after `M4` is profiled, selectively cherry-pick algorithmic/NEON/audio hooks from `docs/POST_M4_HOOK_CATALOG.md` (Bucket #1) while permanently dropping obsolete scalar hooks (Bucket #2).
 
 ---
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Wasmtime-free native host for direct x86-to-C recompiled libsims_guest.so"
+description = "Wasmtime-free native ARM64 host for register-pinned LLVM IR libsims_guest.so"
 
 [dependencies]
 anyhow = "1"

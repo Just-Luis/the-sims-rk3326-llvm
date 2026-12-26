@@ -3,9 +3,10 @@
 # Targets RK3326 Cortex-A35 (ARMv8.0-A, 0 LSE, GLIBC <= 2.36, .text <= 25.00 MiB).
 set -euo pipefail
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GAME_DIR="${GAME_DIR:-/srv/sims-gamedata}"
 CACHE_DIR="${CACHE_DIR:-/srv/sims-cache}"
-WORK_DIR="${WORK_DIR:-/srv/sims-work/the-sims-rk3326-llvm}"
+WORK_DIR="${WORK_DIR:-$REPO_ROOT}"
 SIMS_COMPILE="${SIMS_COMPILE:-$CACHE_DIR/target/release/sims-compile}"
 SIMS_HOST="${SIMS_HOST:-$CACHE_DIR/target/release/sims-host}"
 
@@ -20,7 +21,7 @@ LOT_TRACE_SECS="${LOT_TRACE_SECS:-48}"
 LOT_SCRIPT="${LOT_SCRIPT:-$WORK_DIR/tools/pgo_live_lot.script}"
 SKIP_PASS1="${SKIP_PASS1:-0}"
 GLOBAL_O2="${GLOBAL_O2:-1}"
-OPT_LEVEL="${OPT_LEVEL:-O3}"
+OPT_LEVEL="${OPT_LEVEL:-O2}"
 MAX_TEXT_BYTES=26214400 # 25.00 MiB
 
 if [[ ! -x "$SIMS_COMPILE" ]]; then
