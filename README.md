@@ -293,6 +293,13 @@ Edit `ports/thesims/sims.cfg` (keep Unix LF line endings) to customize behavior:
 
 ---
 
+## Credits & Acknowledgments
+
+- Based on the original static recompilation and Win32/DirectDraw/Direct3D runtime work by **[NickStarlight](https://github.com/NickStarlight/the-sims-wasm)** (`the-sims-wasm`).
+- Built for the [PortMaster](https://portmaster.games/) handheld community.
+
+---
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE). *The Sims* is a trademark of Electronic Arts Inc.; this project is an independent clean-room recompiler and runtime and does not include or distribute any Electronic Arts game files.
