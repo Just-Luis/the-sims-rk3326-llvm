@@ -290,3 +290,9 @@ Edit `ports/thesims/sims.cfg` (keep Unix LF line endings) to customize behavior:
 - **`GLIBC_2.38 not found` / symbol version error on handheld:** Build on **Debian 12 Bookworm** (`GLIBC <= 2.36`), not Ubuntu 24.04 or Debian 13.
 - **`Illegal instruction (SIGILL)` on RK3326:** Cortex-A35 is **ARMv8.0-A** without LSE atomics. Always compile `libsims_guest.so` with `--target cortex-a35` and `sims-host` with `RUSTFLAGS="-C target-cpu=cortex-a35"`.
 - **Warm-boot snapshot ignored after updating `libsims_guest.so`:** Expected — `warmboot.snap` validates the CRC of `libsims_guest.so` and safely falls back to a clean cold boot, then refreshes `warmboot.snap` on exit.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). *The Sims* is a trademark of Electronic Arts Inc.; this project is an independent clean-room recompiler and runtime and does not include or distribute any Electronic Arts game files.
